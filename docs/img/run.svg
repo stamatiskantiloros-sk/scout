@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="t d">
+  <title id="t">One task, start to finish</title>
+  <desc id="d">A task is set up with your rules, then Scout loops: plan, act, record, with an approval gate before anything irreversible. Claims are verified against saved sources and the result is delivered with its sources. If a person is needed, Scout stops, shares a live-view link and resumes later from the saved record.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#171f3c"/>
+    </linearGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#ffffff" fill-opacity="0.05"/>
+    </pattern>
+    <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9 z" fill="#9db0e6"/>
+    </marker>
+    <style>
+      text { font-family: Inter, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .ti { font-size: 30px; font-weight: 700; fill: #f8fafc; }
+      .su { font-size: 15px; fill: #9fb0d6; }
+      .hd { font-size: 11px; font-weight: 700; letter-spacing: 2.2px; }
+      .ct { font-size: 14px; font-weight: 600; fill: #f1f5f9; }
+      .cs { font-size: 12px; fill: #a9b8de; }
+      .lb { font-size: 11.5px; fill: #b9c6ec; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card { fill: #19213f; stroke: #2b3a6b; stroke-width: 1; }
+      .ln { stroke: #9db0e6; stroke-width: 2; fill: none; }
+      .num { font-size: 12px; font-weight: 700; fill: #0b1020; text-anchor: middle; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="680" rx="24" fill="url(#bg)"/>
+  <rect width="1200" height="680" rx="24" fill="url(#dots)"/>
+
+  <text x="48" y="56" class="ti">One task, start to finish</text>
+  <text x="48" y="84" class="su">Every step is saved, every irreversible action is gated, every claim is checked.</text>
+
+  <!-- ============ 1 Task ============ -->
+  <rect x="48" y="124" width="150" height="346" rx="18" fill="#94a3b8" fill-opacity="0.07" stroke="#94a3b8" stroke-opacity="0.5"/>
+  <circle cx="72" cy="152" r="11" fill="#cbd5e1"/>
+  <text x="72" y="156" class="num">1</text>
+  <text x="92" y="157" class="hd" fill="#cbd5e1">TASK</text>
+  <text x="64" y="196" class="ct">You say it in</text>
+  <text x="64" y="215" class="ct">plain words.</text>
+  <rect x="62" y="238" width="122" height="116" rx="12" class="card"/>
+  <text x="74" y="262" class="cs" font-style="italic">"Find 5 papers on</text>
+  <text x="74" y="279" class="cs" font-style="italic">hydrogen blending</text>
+  <text x="74" y="296" class="cs" font-style="italic">since 2023 and</text>
+  <text x="74" y="313" class="cs" font-style="italic">download 2 PDFs"</text>
+  <rect x="62" y="396" width="122" height="30" rx="10" class="card"/>
+  <text x="123" y="415" class="lb mono" text-anchor="middle" fill="#e2e8f0">scout run "…"</text>
+
+  <!-- ============ 2 Rules ============ -->
+  <rect x="222" y="124" width="150" height="346" rx="18" fill="#fbbf24" fill-opacity="0.07" stroke="#fbbf24" stroke-opacity="0.5"/>
+  <circle cx="246" cy="152" r="11" fill="#fbbf24"/>
+  <text x="246" y="156" class="num">2</text>
+  <text x="266" y="157" class="hd" fill="#fcd34d">YOUR RULES</text>
+  <text x="238" y="196" class="ct">You set them,</text>
+  <text x="238" y="215" class="ct">not the agent.</text>
+
+  <rect x="236" y="234" width="126" height="62" rx="12" class="card"/>
+  <text x="248" y="254" class="ct" font-size="12.5">Tor</text>
+  <text x="248" y="272" class="cs">Asked once a task,</text>
+  <text x="248" y="287" class="cs">never assumed.</text>
+
+  <rect x="236" y="306" width="122" height="62" rx="12" class="card"/>
+  <text x="248" y="326" class="ct" font-size="12.5">Rigor</text>
+  <text x="248" y="344" class="cs">quick · standard ·</text>
+  <text x="248" y="359" class="cs">thorough</text>
+
+  <rect x="236" y="378" width="122" height="62" rx="12" class="card"/>
+  <text x="248" y="398" class="ct" font-size="12.5">Approvals</text>
+  <text x="248" y="416" class="cs">ask · auto · deny</text>
+  <text x="248" y="431" class="cs">for risky clicks.</text>
+
+  <!-- ============ 3 Work loop ============ -->
+  <rect x="396" y="124" width="350" height="346" rx="18" fill="#a78bfa" fill-opacity="0.07" stroke="#a78bfa" stroke-opacity="0.55"/>
+  <circle cx="420" cy="152" r="11" fill="#a78bfa"/>
+  <text x="420" y="156" class="num">3</text>
+  <text x="440" y="157" class="hd" fill="#c4b5fd">THE WORK LOOP · UNTIL DONE</text>
+
+  <rect x="416" y="176" width="296" height="54" rx="12" class="card"/>
+  <text x="434" y="199" class="ct">Plan</text>
+  <text x="434" y="217" class="cs">The planner picks the next tool.</text>
+
+  <rect x="416" y="248" width="296" height="54" rx="12" class="card"/>
+  <text x="434" y="271" class="ct">Act</text>
+  <text x="434" y="289" class="cs">Search · fetch · browse · look.</text>
+
+  <rect x="416" y="320" width="296" height="60" rx="12" class="card" stroke="#fbbf24" stroke-opacity="0.8"/>
+  <circle cx="434" cy="341" r="5" fill="#fbbf24"/>
+  <text x="446" y="346" class="ct" fill="#fde68a">Approval gate</text>
+  <text x="434" y="365" class="cs">Irreversible step? A person decides first.</text>
+
+  <rect x="416" y="398" width="296" height="54" rx="12" class="card"/>
+  <text x="434" y="421" class="ct">Record</text>
+  <text x="434" y="439" class="cs">Saved after every step, so it can resume.</text>
+
+  <path class="ln" d="M 564 230 L 564 246" marker-end="url(#ah)"/>
+  <path class="ln" d="M 564 302 L 564 318" marker-end="url(#ah)"/>
+  <path class="ln" d="M 564 380 L 564 396" marker-end="url(#ah)"/>
+  <!-- loop back -->
+  <path class="ln" d="M 712 425 L 730 425 L 730 203 L 716 203" marker-end="url(#ah)"/>
+
+  <!-- ============ 4 Verify ============ -->
+  <rect x="770" y="124" width="180" height="346" rx="18" fill="#34d399" fill-opacity="0.07" stroke="#34d399" stroke-opacity="0.5"/>
+  <circle cx="794" cy="152" r="11" fill="#34d399"/>
+  <text x="794" y="156" class="num">4</text>
+  <text x="814" y="157" class="hd" fill="#6ee7b7">VERIFY</text>
+  <text x="788" y="196" class="ct">Check the claims.</text>
+  <text x="788" y="224" class="cs">Each claim is matched</text>
+  <text x="788" y="241" class="cs">to the saved pages it</text>
+  <text x="788" y="258" class="cs">came from.</text>
+  <rect x="786" y="284" width="148" height="76" rx="12" class="card"/>
+  <text x="798" y="306" class="cs">At higher rigor,</text>
+  <text x="798" y="323" class="cs">independent sources</text>
+  <text x="798" y="340" class="cs">are counted and</text>
+  <text x="798" y="357" class="cs">scored in code.</text>
+
+  <!-- ============ 5 Deliver ============ -->
+  <rect x="974" y="124" width="178" height="346" rx="18" fill="#60a5fa" fill-opacity="0.07" stroke="#60a5fa" stroke-opacity="0.5"/>
+  <circle cx="998" cy="152" r="11" fill="#60a5fa"/>
+  <text x="998" y="156" class="num">5</text>
+  <text x="1018" y="157" class="hd" fill="#93c5fd">DELIVER</text>
+  <text x="992" y="196" class="ct">Hand it over.</text>
+  <rect x="990" y="224" width="146" height="62" rx="12" class="card"/>
+  <text x="1002" y="246" class="ct" font-size="12.5">A report</text>
+  <text x="1002" y="264" class="cs">with its sources.</text>
+  <rect x="990" y="296" width="146" height="62" rx="12" class="card"/>
+  <text x="1002" y="318" class="ct" font-size="12.5">Verified files</text>
+  <text x="1002" y="336" class="cs">Failed checks never</text>
+  <text x="1002" y="350" class="cs">get through.</text>
+  <rect x="990" y="368" width="146" height="62" rx="12" class="card"/>
+  <text x="1002" y="390" class="ct" font-size="12.5">Library inbox</text>
+  <text x="1002" y="408" class="cs">De-duplicated by DOI,</text>
+  <text x="1002" y="422" class="cs">URL and file hash.</text>
+
+  <!-- stage arrows -->
+  <path class="ln" d="M 200 297 L 220 297" marker-end="url(#ah)"/>
+  <path class="ln" d="M 374 297 L 394 297" marker-end="url(#ah)"/>
+  <path class="ln" d="M 748 297 L 768 297" marker-end="url(#ah)"/>
+  <path class="ln" d="M 952 297 L 972 297" marker-end="url(#ah)"/>
+
+  <!-- ============ Hand-off band ============ -->
+  <rect x="48" y="504" width="1104" height="132" rx="18" fill="#fb7185" fill-opacity="0.07" stroke="#fb7185" stroke-opacity="0.5"/>
+  <text x="72" y="534" class="hd" fill="#fda4af">NEEDS A PERSON? SCOUT STOPS, THEN PICKS UP EXACTLY WHERE IT LEFT OFF</text>
+
+  <rect x="72" y="552" width="236" height="62" rx="12" class="card"/>
+  <circle cx="92" cy="583" r="11" fill="#fb7185"/>
+  <text x="92" y="587" class="num">a</text>
+  <text x="112" y="578" class="ct">Scout stops</text>
+  <text x="112" y="597" class="cs">A sign-in, CAPTCHA or block.</text>
+
+  <rect x="350" y="552" width="236" height="62" rx="12" class="card"/>
+  <circle cx="370" cy="583" r="11" fill="#fb7185"/>
+  <text x="370" y="587" class="num">b</text>
+  <text x="390" y="578" class="ct">You get a live view</text>
+  <text x="390" y="597" class="cs">Take over in the real browser.</text>
+
+  <rect x="628" y="552" width="236" height="62" rx="12" class="card"/>
+  <circle cx="648" cy="583" r="11" fill="#fb7185"/>
+  <text x="648" y="587" class="num">c</text>
+  <text x="668" y="578" class="ct">You say it is done</text>
+  <text x="668" y="597" class="cs">Sign in, solve it, approve it.</text>
+
+  <rect x="906" y="552" width="222" height="62" rx="12" class="card"/>
+  <circle cx="926" cy="583" r="11" fill="#fb7185"/>
+  <text x="926" y="587" class="num">d</text>
+  <text x="946" y="578" class="ct mono">scout resume</text>
+  <text x="946" y="597" class="cs">Continues from the record.</text>
+
+  <path class="ln" d="M 310 583 L 348 583" marker-end="url(#ah)"/>
+  <path class="ln" d="M 588 583 L 626 583" marker-end="url(#ah)"/>
+  <path class="ln" d="M 866 583 L 904 583" marker-end="url(#ah)"/>
+</svg>
