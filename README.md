@@ -9,7 +9,7 @@
 ![Eval gates: passed](https://img.shields.io/badge/eval%20gates-passed-brightgreen)
 ![Models: any OpenAI-compatible](https://img.shields.io/badge/models-any%20OpenAI--compatible-lightgrey)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Safety](#safety) · [Commands](#commands) · [Model roles](#model-roles) · [Evals](#evals) · [Docs](#documentation)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Commands](#commands) · [Model roles](#model-roles) · [Evals](#evals) · [Docs](#documentation)
 
 </div>
 
@@ -41,15 +41,19 @@ flowchart LR
     subgraph WS["Your workstation"]
         S["<b>Scout</b><br/><sub>planner loop · task record · approval gates</sub>"]
     end
-    M["<b>Model server</b><br/><sub>any engine, any model<br/>OpenAI-style API</sub>"]
+    M["<b>Model server</b><br/><sub>any engine, any model</sub>"]
     subgraph VM["Browser VM"]
-        B["<b>Real browsers</b><br/><sub>virtual screen · Tor on or off<br/>live view · disposable desktop</sub>"]
+        direction TB
+        B["<b>Real browsers</b><br/><sub>virtual screen · live view</sub>"]
+        T["<b>Tor</b><br/><sub>on or off, your choice</sub>"]
+        D["<b>Disposable desktop</b><br/><sub>for apps that are not web pages</sub>"]
+        B ~~~ T ~~~ D
     end
     W(["The open web"])
     L["<b>Knowledge library</b><br/><sub>verified, de-duplicated items</sub>"]
     S <-->|"model calls"| M
-    S <-->|"SSH + tunnel"| B
-    B <--> W
+    S <-->|"SSH + tunnel"| VM
+    VM <--> W
     S -->|"verified results"| L
     You <-->|"approvals · hand-offs"| S
 ```
