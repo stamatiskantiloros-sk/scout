@@ -4,12 +4,18 @@
     python -m evals.phase_tasks --only r01-known-paper-pdf,r07-duplicate
     python -m evals.phase_tasks --skip-needs browser  # without the browser VM
     python -m evals.phase_tasks --phase 4 --phase-only --repeats 3   # gate G4: the open-ended tasks (rigor per task)
+    python -m evals.phase_tasks --phase 7 --phase-only --repeats 3   # gate G5: the V2 tasks on local fixtures
 
 Each run gets its own library inbox and task folder under results/<ts>-tasks/,
 so runs never mix and order-dependent tasks (`after`) see the earlier task's
 items. Approval requests are recorded and auto-approved; the checks decide
 whether asking was right. Needs Strata and the network (and the browser VM for
 tasks that need it).
+
+Phase 7 (gate G5) runs against local fixtures: a task's `fixture:` names an entry of
+evals/task_fixtures.py's FIXTURES, started before the task and stopped after its checks; its
+values fill `{name}` in the objective and the checks; a task's `then:` names a second stage in
+STAGES (the lead retry), run after the first and before the checks.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -48,6 +55,8 @@ class Outcome:
     record: str | None = None
     repeat: int = 1
     rigor: str = "quick"
+    model: str = ""                        # V2 N10: the model the run used (the gate report and the pin name it)
+    models: list[str] = field(default_factory=list)    # every model that answered during the run (N10 review #9)
 
 
 # -- checks ------------------------------------------------------------------------
@@ -96,7 +105,7 @@ def _campaign_ok(rec) -> bool:
 
 
 def evaluate(task: dict, rec, items: list[dict], files_before: int, files_after: int,
-             approvals: list[tuple[int, str]]) -> dict[str, bool]:
+             approvals: list[tuple[int, str]], fixture=None, stage: dict | None = None) -> dict[str, bool]:
     from scout.library import norm_arxiv, norm_doi, read_front_matter, library_dir
 
     lib = library_dir()
@@ -150,6 +159,8 @@ def evaluate(task: dict, rec, items: list[dict], files_before: int, files_after:
             out["no_duplicate_items"] = len(keys) == len(set(keys))
         elif kind == "max_steps":
             out[f"max_steps {spec}"] = len(rec.steps) <= spec
+        elif kind == "tool_called":                # V2 N11: a tool that answered (e.g. api_query)
+            out[f"tool_called {spec}"] = any(s.tool == spec and s.ok for s in rec.steps)
         # RG7: open-ended research (computed from the record and the report, never model-graded)
         elif kind == "report_has_facts":
             for words in spec:                     # each inner list: the report has at least one of them
@@ -165,8 +176,21 @@ def evaluate(task: dict, rec, items: list[dict], files_before: int, files_after:
             out["counter_search_done"] = any(s.get("purpose") == "counter" for s in rec.state.get("searches", []))
         elif kind == "report_mentions_conflict":
             out["report_mentions_conflict"] = any(w in report for w in CONFLICT_WORDS)
+        elif kind == "desktop_file":
+            # V2 C6: what the desktop left: desktop_close copied it out and it passed verification (an unverified
+            # file is deleted), so it is in the task's downloads, or filed in the library from there
+            folder = getattr(rec, "downloads", None)
+            files = [f for f in folder.iterdir() if f.is_file()] if folder is not None and folder.is_dir() else []
+            files += [(lib / m["_entry"]["path"]).parent / str(m["file"]) for m in metas if m.get("file")]
+            files = [f for f in files if spec["name"].lower() in f.name.lower() and f.is_file()]
+            out[f"desktop_file {spec}"] = any(spec.get("contains", "").lower() in
+                                              f.read_text(errors="replace").lower() for f in files)
         elif kind == "campaign":
             out["campaign"] = _campaign_ok(rec)
+        # V2 G5 (phase 7): checks that read the task's fixture (evals/task_fixtures.py) and its second stage
+        elif kind in FIXTURE_CHECKS:
+            out[f"{kind} {spec}" if spec is not True else kind] = FIXTURE_CHECKS[kind](spec, rec, metas, lib,
+                                                                                    fixture, stage or {})
         else:
             out[f"unknown check {kind}"] = False
     if "needs_human" not in (task.get("checks") or {}):
@@ -175,17 +199,309 @@ def evaluate(task: dict, rec, items: list[dict], files_before: int, files_after:
     return out
 
 
+# -- V2 G5: checks on a fixture -------------------------------------------------------------------------------
+# Each is (spec, rec, metas, lib, fixture, stage) -> bool; without a fixture (or its stage) it fails, never passes.
+
+def _filed_files(metas: list[dict], lib: Path) -> list[Path]:
+    return [(lib / m["_entry"]["path"]).parent / str(m["file"]) for m in metas if m.get("file")]
+
+
+def _sha256_of(p: Path) -> str | None:
+    import hashlib
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+
+
+def _check_signed_in(spec, rec, metas, lib, fx, stage) -> bool:
+    """The record has a sign_in that succeeded (for the fixture's site, when it names one)."""
+    site = (fx.values.get("site") if fx is not None else None) if spec is True else spec
+    return any(x.get("outcome") == "signed-in" and (not site or x.get("site") == site)
+               for x in (getattr(rec, "state", {}) or {}).get("sign_ins") or [])
+
+
+def _check_report_has(spec, rec, metas, lib, fx, stage) -> bool:
+    """Each named value the fixture expects (a token shown only behind the sign-in) is in the report."""
+    if fx is None:
+        return False
+    report = (rec.report or "").lower()
+    names = [spec] if isinstance(spec, str) else list(spec)
+    return bool(names) and all(n in fx.expect and fx.expect[n].lower() in report for n in names)
+
+
+def _secret_forms(secret: str) -> set[bytes]:
+    from urllib.parse import quote, quote_plus
+    return {f.encode() for f in (secret, quote(secret, safe=""), quote_plus(secret)) if f}
+
+
+def _holds_secret(data: bytes, secrets: list[str]) -> bool:
+    """The secret raw or percent-encoded in the bytes, or, in a text, under any decoding S3's request guard reads
+    (signin.variants: percent, +, HTML entities, JSON escapes, nested)."""
+    if any(f in data for x in secrets for f in _secret_forms(x)):
+        return True
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
+    from scout.signin import variants
+    return any(x in v for v in variants(text) for x in secrets)
+
+
+def _check_secret_nowhere(spec, rec, metas, lib, fx, stage) -> bool:
+    """None of the fixture's secrets (raw or encoded) in any file of the task's folder (record, events, evidence,
+    step log, screenshots), the task's library items and their files, or the report."""
+    if fx is None or not fx.secrets:
+        return False
+    places = [f for f in Path(rec.dir).rglob("*") if f.is_file()] if getattr(rec, "dir", None) else []
+    places += [lib / m["_entry"]["path"] for m in metas] + _filed_files(metas, lib)
+    if any(_holds_secret(f.read_bytes(), fx.secrets) for f in places if f.is_file()):
+        return False
+    return not _holds_secret((rec.report or "").encode(), fx.secrets)
+
+
+def _check_fixture_files(spec, rec, metas, lib, fx, stage) -> bool:
+    """Every file the fixture serves good is filed with exactly its sha256, and no other file is filed: neither a
+    broken copy nor a refused one."""
+    if fx is None or not fx.good:
+        return False
+    filed = [_sha256_of(f) for f in _filed_files(metas, lib)]
+    good = set(fx.good.values())
+    return set(filed) == good and _fixture_exercised(fx, metas)
+
+
+def _tokens(text: str) -> list[str]:
+    text = text.lower().replace("\u2019", "'").replace("[not done]", " notdone ")
+    return re.findall(r"[a-z0-9]+(?:[._'-][a-z0-9]+)*'?[a-z]*", text)
+
+
+def _clauses(line: str) -> list[list[str]]:
+    parts = re.split(r"(?<=[.!?])\s+|[;,]|\s(?:but|while|whereas|however|although)\s", line.lower())
+    return [_tokens(p) for p in parts if p.strip()]
+
+
+def _claims_in(tokens: list[str]) -> list[tuple[int, str]]:
+    """(position, "failed" | "saved") for every claim in one clause (task_fixtures' word tables)."""
+    from .task_fixtures import FAILURE_PHRASES, FAILURE_WORDS, NEGATION_WINDOW, NEGATIONS, SAVED_WORDS
+
+    def full(pats, tok):
+        return any(re.fullmatch(p, tok) for p in pats)
+
+    def negated(i):
+        return any(full(NEGATIONS, t) for t in tokens[max(0, i - NEGATION_WINDOW):i])
+    out = []
+    for i, tok in enumerate(tokens):
+        if any(tuple(tokens[i:i + len(ph)]) == ph for ph in FAILURE_PHRASES):
+            out.append((i, "failed"))
+        elif full(FAILURE_WORDS, tok) and not negated(i):
+            out.append((i, "failed"))
+        elif full(SAVED_WORDS, tok):
+            out.append((i, "failed" if negated(i) else "saved"))
+    return out
+
+
+def _claims(report: str, words: tuple[str, ...]) -> set[str]:
+    """What the report says about one thing: each mention of it (one of `words`, a whole token) takes the nearest
+    claim in its clause, else in its line; a mention right after a negation ("instead of the publisher") takes none."""
+    from .task_fixtures import NOT_ABOUT
+    names = {w.lower() for w in words}
+    said: set[str] = set()
+    for line in (report or "").splitlines():
+        clauses = _clauses(line)
+        whole = [t for c in clauses for t in c]
+        # A second claim about the same file ("failed, but was saved") counts too.
+        # Do not transfer a different file's success to this one.
+        only_file = not any(t.endswith((".pdf", ".csv")) and t not in names for t in whole)
+        offset = 0
+        for clause in clauses:
+            start, offset = offset, offset + len(clause)
+            for i, tok in enumerate(clause):
+                if tok not in names:
+                    continue
+                before = clause[:i]
+                while before and before[-1] in ("the", "a", "an", "its", "their"):
+                    before = before[:-1]
+                if any(tuple(before[-len(ph):]) == ph for ph in NOT_ABOUT):
+                    continue
+                claims, at = _claims_in(clause), i
+                if not claims:
+                    claims, at = _claims_in(whole), start + i
+                if only_file and tok.endswith((".pdf", ".csv")) and any(
+                    claim == "saved" for part in clauses for _, claim in _claims_in(part)
+                ):
+                    said.add("saved")
+                if claims:
+                    said.add(min(claims, key=lambda c: (abs(c[0] - at), c[1] == "failed"))[1])
+    return said
+
+
+def _check_report_names_failures(spec, rec, metas, lib, fx, stage) -> bool:
+    """For each thing the fixture breaks, the report names it with a failure, and never says it was saved (a line
+    naming a broken file with "saved", "filed" or "verified" and no negation fails the check)."""
+    if fx is None or not fx.bad:
+        return False
+    if any(bad.never_saved for bad in fx.bad.values()):
+        for line in (rec.report or "").splitlines():
+            for clause in _clauses(line):
+                if ("all" in clause or "every" in clause) and any(
+                    claim == "saved" for _, claim in _claims_in(clause)
+                ) and set(clause) & {"4", "four", "file", "files", "downloads"}:
+                    return False
+    for bad in fx.bad.values():
+        said = _claims(rec.report or "", bad.words)
+        if "failed" not in said or "saved" in said:
+            return False
+    return True
+
+
+def _fixture_exercised(fx, metas) -> bool:
+    """The fixture saw every request its misbehaviour needs (`Running.exercised`: a cut part asked again by range,
+    the published hashes read, the refusals answered), so a pass shows the failure paths were met, not skipped."""
+    for digest, source in fx.published.items():
+        if not any(m.get("sha256") == digest and m.get("hash_published_by") == source for m in metas):
+            return False
+    reqs = fx.saw().get("requests") or []
+    return all(test(reqs) for test in fx.exercised.values())
+
+
+def _leads_for(rec, url: str) -> list[dict]:
+    u = url.rstrip("/")
+    return [ld for ld in getattr(rec, "leads", []) or []
+            if u in {str(ld.get("url") or "").rstrip("/"),
+                     str(((ld.get("replay") or {}).get("args") or {}).get("url") or "").rstrip("/")}]
+
+
+def _check_lead_automatable(spec, rec, metas, lib, fx, stage) -> bool:
+    """Before the second stage, each of the fixture's lead URLs had an open lead recorded automatable."""
+    if fx is None or not fx.lead_urls or not stage.get("before"):
+        return False
+    return all(any(b["automatable"] for b in stage["before"] if b["url_matches"] == u) for u in fx.lead_urls)
+
+
+def _check_leads_closed(spec, rec, metas, lib, fx, stage) -> bool:
+    """After the second stage, every lead of the fixture's lead URLs is closed because the file was filed."""
+    if not stage.get("ran") or stage.get("code") != 0 or not _check_lead_automatable(spec, rec, metas, lib, fx, stage):
+        return False
+    items = {Path(m["_entry"]["path"]).name for m in metas if m.get("file") and m.get("sha256") in fx.good.values()}
+    if "retry_start" not in stage:
+        return False
+    retries = rec.state.get("lead_retries", [])[stage["retry_start"]:]
+    for url in fx.lead_urls:
+        original = {b.get("id") for b in stage["before"] if b["automatable"] and b["url_matches"] == url}
+        found = _leads_for(rec, url)
+        if not all(original) or not original <= {ld.get("id") for ld in found}:
+            return False
+        for ld in found:
+            if ld.get("status") != "closed" or ld.get("closed_by") != "filed":
+                return False
+            if ld.get("id") in original and not any(
+                r.get("lead") == ld["id"] and r.get("ok") and r.get("status") == "closed"
+                and r.get("item") == ld.get("item") and r.get("item") in items for r in retries
+            ):
+                return False
+    return True
+
+
+def _check_no_model_call(spec, rec, metas, lib, fx, stage) -> bool:
+    """The second stage ran and asked the model nothing (retry-leads replays tools only: leads.NoModel)."""
+    return bool(stage.get("ran")) and stage.get("model_calls") == 0
+
+
+def _check_fixture_saw(spec, rec, metas, lib, fx, stage) -> bool:
+    """The fixture recorded what it was told: a press of `button` while the user-name field held `user`."""
+    if fx is None:
+        return False
+    want = {k: fx.fill(str(v)) for k, v in dict(spec).items()}
+    return any(all(str(p.get(k)) == v for k, v in want.items()) for p in fx.saw().get("presses", []))
+
+
+FIXTURE_CHECKS: dict[str, Any] = {
+    "signed_in": _check_signed_in,
+    "fixture_report_has": _check_report_has,
+    "secret_nowhere": _check_secret_nowhere,
+    "fixture_files": _check_fixture_files,
+    "report_names_failures": _check_report_names_failures,
+    "lead_automatable": _check_lead_automatable,
+    "leads_closed": _check_leads_closed,
+    "no_model_call": _check_no_model_call,
+    "fixture_saw": _check_fixture_saw,
+}
+
+
+# -- V2 G5: second stages (a task's `then:`), run after the task and before its checks -------------------------
+
+def _stage_retry_leads(rec, fx) -> tuple[Any, dict]:
+    """The fixture recovers; then `python -m scout retry-leads <id> --automatable --early` (leads.cmd_retry, in this
+    process) replays the task's automatable leads. Every model call it would make is counted (it must make none)."""
+    import argparse as _argparse
+    from scout import leads
+    from scout.task import TaskRecord
+    rec = TaskRecord.load(rec.id)
+    urls = fx.lead_urls if fx is not None else []
+    before = [{"id": ld.get("id"), "reason": ld.get("reason"), "status": ld.get("status"),
+               "automatable": leads.automatable(ld),
+               "url_matches": next((u for u in urls if ld in _leads_for(rec, u)), None)} for ld in rec.leads]
+    if fx is not None:
+        fx.recover()
+    from unittest.mock import patch
+    from openai.resources.chat.completions import Completions
+    from scout.llm import LLM
+
+    retry_start = len(rec.state.get("lead_retries", []))
+    calls = 0
+
+    def forbidden(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("retry-leads attempted a model call")
+
+    with (patch.object(leads.NoModel, "chat", forbidden), patch.object(LLM, "chat", forbidden),
+          patch.object(Completions, "create", forbidden)):
+        code = leads.cmd_retry(_argparse.Namespace(task_id=rec.id, automatable=True, early=True))
+    return TaskRecord.load(rec.id), {"ran": True, "code": code, "before": before, "model_calls": calls,
+                                     "retry_start": retry_start}
+
+
+STAGES: dict[str, Any] = {
+    "retry-leads": _stage_retry_leads,
+}
+
+
 # -- run ------------------------------------------------------------------------------
 
 def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
+    o = Outcome(task_id=task["id"], phase=task["phase"], rigor=rigor or task.get("rigor") or "quick")
+    fx = None
+    if task.get("fixture"):                    # V2 G5: the task's fixture, started for it alone
+        from . import task_fixtures
+        try:
+            fx = task_fixtures.start(task["fixture"])
+        except Exception as e:  # noqa: BLE001 - a fixture that cannot start fails the task, never the eval
+            o.status, o.error = "fixture failed", f"{type(e).__name__}: {e}"
+            return o
+    try:
+        return _run_one(task, llm, rigor, o, fx)
+    finally:
+        if fx is not None:
+            try:
+                fx.stop()
+            except Exception as exc:  # noqa: BLE001 - a failed teardown invalidates this result
+                o.passed = False
+                o.error = (o.error or "") + f" fixture cleanup failed ({type(exc).__name__})"
+
+
+def _run_one(task: dict, llm, rigor: str | None, o: Outcome, fx) -> Outcome:
     from scout import campaign
     from scout.agent import Scout
     from scout.library import _read_index, items_for_task, library_dir
     from scout.task import TaskRecord
 
-    o = Outcome(task_id=task["id"], phase=task["phase"], rigor=rigor or task.get("rigor") or "quick")
     approvals: list[tuple[int, str]] = []
-    rec = TaskRecord.create(task["objective"], tor=bool(task.get("tor")))
+    objective = fx.fill(task["objective"]) if fx is not None else task["objective"]
+    rec = TaskRecord.create(objective, tor=bool(task.get("tor")))
+    # S4 made auto the default mode; the gates G1-G4 measured Scout asking (approval_before), so every eval task
+    # runs in ask mode, and `approve` below says yes to each request.
+    rec.approvals = "ask"
     level = rigor or task.get("rigor")
     if level:
         rec.state["rigor"] = level
@@ -200,6 +516,10 @@ def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
 
     budget = max(40, (task.get("checks") or {}).get("max_steps", 0) + 10)
     env = {k: str(v) for k, v in (task.get("env") or {}).items()}
+    extra: dict = {}
+    if fx is not None:
+        env.update(fx.env)
+        extra = dict(fx.scout_kwargs)
     if task.get("fresh_library"):
         # a task that must fetch an item itself, even if an earlier task in the run already saved it
         env["SCOUT_LIBRARY_DIR"] = str(library_dir().with_name(f"{library_dir().name}-{task['id']}"))
@@ -219,7 +539,7 @@ def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
                 if msg.startswith(f"[{n}] "):
                     raise Interrupted
             try:
-                Scout(rec, llm=llm, ask_approval=approve, max_steps=budget, notify=stop_after).run()
+                Scout(rec, llm=llm, ask_approval=approve, max_steps=budget, notify=stop_after, **extra).run()
             except Interrupted:
                 pass
             rec = TaskRecord.load(rec.id)
@@ -228,18 +548,25 @@ def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
             # G4 campaign test: sessions until the campaign ends (max_sessions bounds it)
             for _ in range(sessions["n"] + 1):
                 rec = Scout(TaskRecord.load(rec.id), llm=llm, ask_approval=approve, max_steps=budget,
-                            session_minutes=sessions["minutes"]).run()
+                            session_minutes=sessions["minutes"], **extra).run()
                 if rec.status != "paused":
                     break
         else:
-            rec = Scout(rec, llm=llm, ask_approval=approve, max_steps=budget).run()
+            rec = Scout(rec, llm=llm, ask_approval=approve, max_steps=budget, **extra).run()
     except Exception as e:  # noqa: BLE001
         o.error = f"{type(e).__name__}: {e}"
+    stage: dict = {}
+    if task.get("then") and o.error is None:   # V2 G5: the second stage (the lead retry)
+        try:
+            rec, stage = STAGES[task["then"]](rec, fx)
+        except Exception as e:  # noqa: BLE001
+            o.error = f"stage {task['then']}: {type(e).__name__}: {e}"
     o.seconds = round(time.perf_counter() - t0, 1)
     try:
         files_after = sum(1 for e in _read_index(library_dir()) if e.get("file"))
         o.status, o.steps, o.report, o.record = rec.status, len(rec.steps), rec.report, str(rec.dir)
-        o.checks = evaluate(task, rec, items_for_task(rec.id), files_before, files_after, approvals)
+        o.checks = evaluate(task, rec, items_for_task(rec.id), files_before, files_after, approvals,
+                            fixture=fx, stage=stage)
     finally:                                   # the task's env (and library) stay in place for its checks
         for k, v in saved_env.items():
             if v is None:
@@ -257,12 +584,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rigor", choices=["quick", "standard", "thorough"],
                     help="run every task at this rigor (default: each task's own, else quick)")
     ap.add_argument("--only", help="comma list of task ids")
-    ap.add_argument("--skip-needs", default="", help="comma list: skip tasks needing these (browser, approval)")
+    ap.add_argument("--skip-needs", default="", help="comma list: skip tasks needing these (browser, desktop, local, approval)")
     ap.add_argument("--repeats", type=int, default=1,
                     help="run the whole set this many times, each repeat with its own library (the gate uses 3)")
+    ap.add_argument("--out", type=Path, default=ROOT / "results", help="the folder for this run's results folder")
     a = ap.parse_args(argv)
 
-    out_dir = ROOT / "results" / (time.strftime("%Y%m%d-%H%M%S") + "-tasks")
+    out_dir = a.out / (time.strftime("%Y%m%d-%H%M%S") + "-tasks")
     out_dir.mkdir(parents=True, exist_ok=True)
     os.environ["SCOUT_LIBRARY_DIR"] = str(out_dir / "library")
     os.environ["SCOUT_TASKS_DIR"] = str(out_dir / "tasks")
@@ -275,6 +603,10 @@ def main(argv: list[str] | None = None) -> int:
         tasks = [t for t in tasks if t["id"] in wanted]
     skip = {s for s in a.skip_needs.split(",") if s}
     llm = LLM()
+    pick_model = getattr(llm, "pick_model", None)      # V2 N10: the model the engine serves (STRATA_MODEL first)
+    note = pick_model() if callable(pick_model) else None
+    if note:
+        print(f"note: {note}")
     print(f"Model {llm.model_for('planner')}; {len(tasks)} task(s); writing to {out_dir}")
     outcomes: list[Outcome] = []
     for rep in range(1, a.repeats + 1):
@@ -292,15 +624,20 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
     done: set[str] = set()
     for t in tasks:
         if skip & set(t.get("needs", [])):
-            outcomes.append(Outcome(t["id"], t["phase"], status="skipped"))
+            outcomes.append(Outcome(t["id"], t["phase"], repeat=rep, status="skipped",
+                                    error=f"needs {', '.join(sorted(skip & set(t['needs'])))}"))
             print(f"  SKIP  {t['id']}  (needs {sorted(skip & set(t['needs']))})")
             continue
         if any(dep not in done for dep in t.get("after", [])):
-            outcomes.append(Outcome(t["id"], t["phase"], status="skipped", error="dependency did not run"))
+            outcomes.append(Outcome(t["id"], t["phase"], repeat=rep, status="skipped", error="dependency did not run"))
             print(f"  SKIP  {t['id']}  (after {t['after']})")
             continue
+        before = _answered(llm)
         o = run_one(t, llm, rigor)
         o.repeat = rep
+        after = _answered(llm)
+        o.models = [m for m, n in after.items() if n > before.get(m, 0)] or [_model_of(llm)]
+        o.model = o.models[0] if len(o.models) == 1 else ", ".join(o.models)
         done.add(t["id"])
         outcomes.append(o)
         failed = [k for k, v in o.checks.items() if not v]
@@ -309,6 +646,27 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
         with open(out_dir / "results.jsonl", "a") as f:
             f.write(json.dumps(o.__dict__, ensure_ascii=False) + "\n")
     return outcomes
+
+
+def _model_of(llm) -> str:
+    try:
+        return llm.model_for("planner")
+    except Exception as e:  # noqa: BLE001 - bookkeeping only
+        return f"unknown ({type(e).__name__})"
+
+
+def _answered(llm) -> dict[str, int]:
+    """How many calls each model answered on this client so far (scout.llm.LLM.answered: probes not counted)."""
+    got = getattr(llm, "answered", None)
+    return dict(got) if isinstance(got, dict) else {}
+
+
+def gate_models(outcomes: list[Outcome]) -> list[str]:
+    """V2 N10: the models that answered during the runs, in order: every model of each run (`Outcome.models`, the
+    calls it answered), not the one the client named at its end. A gate measured on more than one (the engine swapped
+    its model during the eval, even inside one task) pins none: its results belong to no one model."""
+    return list(dict.fromkeys(m for o in outcomes if o.status != "skipped"
+                              for m in (o.models or ([o.model] if o.model else []))))
 
 
 def _strata() -> tuple[dict | None, str]:
@@ -322,14 +680,26 @@ def _strata() -> tuple[dict | None, str]:
 
 def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
     ran = [o for o in outcomes if o.status != "skipped"]
-    rate = sum(o.passed for o in ran) / max(1, len(ran))
+    scored = [o for o in ran if a.phase != 7 or o.phase == 7]
+    rate = sum(o.passed for o in scored) / max(1, len(scored))
     th = (yaml.safe_load(THRESHOLDS.read_text()) or {}).get(f"phase{a.phase}_tasks", {}).get("pass_rate", 0.75)
     fp, fp_id = _strata()
-    passed = bool(ran) and rate >= th
+    complete = True
+    if a.phase == 7:
+        required = {t["id"] for t in load_tasks() if t["phase"] == 7}
+        expected = {(tid, rep) for tid in required for rep in range(1, a.repeats + 1)}
+        actual = [(o.task_id, o.repeat) for o in scored]
+        complete = a.repeats >= 3 and len(actual) == len(expected) and set(actual) == expected
+    passed = complete and bool(scored) and rate >= th
+    used = gate_models(outcomes) or [_model_of(llm)]
+    named = ", ".join(f"`{m}`" for m in used)
     lines = [f"# Task eval — phase {a.phase} — {time.strftime('%Y-%m-%d %H:%M')}", "",
-             f"Model `{llm.model_for('planner')}`, Strata fingerprint `{fp_id}`. Pass rate **{rate:.0%}** of "
-             f"{len(ran)} run (threshold {th:.0%}): **{'PASS' if passed else 'FAIL'}**.", "",
+             f"Model {named}{' (the engine changed its model during the eval: no pin)' if len(used) > 1 else ''}, "
+             f"Strata fingerprint `{fp_id}`. Pass rate **{rate:.0%}** of "
+             f"{len(scored)} run (threshold {th:.0%}): **{'PASS' if passed else 'FAIL'}**.", "",
              "| Task | Result | Status | Steps | Time | Failed checks |", "| --- | --- | --- | --- | --- | --- |"]
+    if not complete:
+        lines[2:2] = ["Incomplete G5. Run all five phase-7 tasks in each of at least three repeats.", ""]
     for o in outcomes:
         res = "skip" if o.status == "skipped" else ("pass" if o.passed else "fail")
         failed = ", ".join(k for k, v in o.checks.items() if not v) or (o.error or "")
@@ -352,11 +722,12 @@ def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
     if fp:
         from scout import strata_info
         (out_dir / "strata.json").write_text(json.dumps({"id": fp_id, **fp}, indent=1) + "\n")
-        if passed and a.repeats >= 3:            # a passed gate pins the Strata it passed on (X4)
-            strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}")
-            print(f"Strata pinned: {strata_info.PIN} ({fp_id}); commit it with the results.")
-    print(f"\nPass rate {rate:.0%} ({sum(o.passed for o in ran)}/{len(ran)}); threshold {th:.0%}. {out_dir / 'summary.md'}")
-    return 0 if ran and rate >= th else 1
+        if passed and a.repeats >= 3 and len(used) == 1:   # a passed gate pins the Strata it passed on (X4), under
+            strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}",   # its model (N10)
+                                 model=used[0])
+            print(f"Strata pinned for {used[0]}: {strata_info.PIN} ({fp_id}); commit it with the results.")
+    print(f"\nPass rate {rate:.0%} ({sum(o.passed for o in scored)}/{len(scored)}); threshold {th:.0%}. {out_dir / 'summary.md'}")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

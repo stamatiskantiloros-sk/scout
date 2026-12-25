@@ -16,12 +16,13 @@ through (half-open) and closes again on success.
 
 from __future__ import annotations
 
+import contextvars
 import email.utils
 import os
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
@@ -196,8 +197,15 @@ class RetryTransport(httpx.BaseTransport):
         # Fault injection for resilience evals: SCOUT_CHAOS_DOWN="api.openalex.org,…" makes those hosts unreachable.
         if host in {h.strip() for h in os.environ.get("SCOUT_CHAOS_DOWN", "").split(",") if h.strip()}:
             raise httpx.ConnectError(f"chaos: {host} is marked down (SCOUT_CHAOS_DOWN)", request=request)
+        from .routes import SAFE_METHODS
+        once = request.method not in SAFE_METHODS or request.extensions.get("scout_once")
         breaker = self.breakers.get(host)
         start = self.policy.clock()
+        deadline = request.extensions.get("scout_deadline")
+
+        def can_retry(wait: float) -> bool:
+            return (attempt < self.policy.attempts and self.policy.clock() - start + wait <= self.policy.max_elapsed
+                    and (deadline is None or wait < deadline.remaining()))
         # The breaker guards a host across *separate* requests; it is checked before the first try only,
         # so it never cuts short the retry budget of the request already in progress.
         breaker.before(host)
@@ -205,19 +213,22 @@ class RetryTransport(httpx.BaseTransport):
             try:
                 response = self.inner.handle_request(request)
             except Exception as exc:  # noqa: BLE001
-                if not is_transient(exc):
+                if once or not is_transient(exc):
                     raise
                 breaker.failure()
                 wait = self.policy.backoff(attempt)
-                if attempt == self.policy.attempts or self.policy.clock() - start + wait > self.policy.max_elapsed:
+                if not can_retry(wait):
                     raise
                 self._note(f"{host}: {type(exc).__name__}; retry {attempt} in {wait:.1f}s")
                 self.policy.sleep(wait)
                 continue
+            if (once or response.status_code == 429 or response.headers.get("cf-mitigated", "").lower() == "challenge"
+                    or "retry-after" in response.headers):
+                return response
             if response.status_code in TRANSIENT_STATUS:
                 breaker.failure()
                 wait = self.policy.backoff(attempt, retry_after_seconds(response.headers))
-                if attempt == self.policy.attempts or self.policy.clock() - start + wait > self.policy.max_elapsed:
+                if not can_retry(wait):
                     return response                     # the caller sees the real status
                 response.close()
                 self._note(f"{host}: HTTP {response.status_code}; retry {attempt} in {wait:.1f}s")
@@ -242,9 +253,18 @@ class Deadline:
     seconds: float | None                     # None = no limit
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     started: float = field(default=0.0)
+    cap: float | None = None                  # V2 N8: the most `extend` may grow `seconds` to (None: never grows)
 
     def __post_init__(self) -> None:
         self.started = self.clock()
+
+    def extend(self, seconds: float) -> float:
+        """V2 N8: grow the budget by `seconds` (time lost to the engine), never past `cap`; returns what was added."""
+        if self.seconds is None or self.cap is None or seconds <= 0:
+            return 0.0
+        added = max(0.0, min(seconds, self.cap - self.seconds))
+        self.seconds += added
+        return added
 
     def remaining(self) -> float:
         return float("inf") if self.seconds is None else self.seconds - (self.clock() - self.started)
@@ -254,14 +274,67 @@ class Deadline:
         return self.remaining() <= 0
 
     def fraction_used(self) -> float:
-        return 0.0 if self.seconds is None else min(1.0, (self.clock() - self.started) / self.seconds)
+        if self.seconds is None:
+            return 0.0
+        if self.seconds <= 0:                   # no time at all (a job's run with nothing left): all of it used
+            return 1.0
+        return min(1.0, (self.clock() - self.started) / self.seconds)
 
     def check(self, what: str = "task") -> None:
         if self.expired:
             raise DeadlineExceeded(f"{what} time budget of {self.seconds:.0f}s used up")
 
 
-_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scout-limit")
+class DaemonPool:
+    """A thread pool whose workers are daemon threads (V2 N8 review 13): a call abandoned after its time limit that
+    never returns never keeps the process from exiting, as ThreadPoolExecutor's workers (joined at exit) would. At
+    most `max_workers` threads, started as work needs them; more work waits in the queue (bounded: hung calls never
+    pile up threads). A queued call whose future was cancelled never runs."""
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = "scout-limit"):
+        import queue
+        self._queue: Any = queue.SimpleQueue()
+        self._max, self._prefix = max(1, int(max_workers)), thread_name_prefix
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._idle = 0
+        self._pending = 0
+
+    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future:
+        future: Future = Future()
+        with self._lock:
+            if self._pending >= 2 * self._max:
+                future.set_exception(DeadlineExceeded("the time-limit pool and its queue are full"))
+                return future
+            self._pending += 1
+            if self._pending > self._idle and len(self._threads) < self._max:
+                t = threading.Thread(target=self._work, name=f"{self._prefix}_{len(self._threads)}", daemon=True)
+                self._threads.append(t)
+                t.start()
+        self._queue.put((future, contextvars.copy_context(), fn, args, kwargs))
+        return future
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                self._idle += 1
+            future, context, fn, args, kwargs = self._queue.get()
+            with self._lock:
+                self._idle -= 1
+                self._pending -= 1
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = context.run(fn, *args, **kwargs)
+            except BaseException as e:  # noqa: BLE001 - the caller's future.result() raises it
+                future.set_exception(e)
+            else:
+                future.set_result(result)
+                del result
+            del future, context, fn, args, kwargs
+
+
+_POOL: Any = DaemonPool(max_workers=8, thread_name_prefix="scout-limit")
 
 
 def run_with_time_limit(fn: Callable[..., T], seconds: float | None, *args: Any, **kwargs: Any) -> T:
@@ -277,4 +350,99 @@ def run_with_time_limit(fn: Callable[..., T], seconds: float | None, *args: Any,
     try:
         return future.result(timeout=seconds)
     except FutureTimeout:
+        future.cancel()                         # still queued: it never starts later
         raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s") from None
+
+
+def start(fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future:
+    """fn in the time-limit pool, for a caller that may wait for it in more than one go (`wait_for`)."""
+    return _POOL.submit(fn, *args, **kwargs)
+
+
+def wait_for(future: Future, seconds: float) -> Any:
+    """The result of a call `start` began, waiting at most `seconds` now; DeadlineExceeded leaves it running, so a
+    later wait_for can take its result."""
+    try:
+        return future.result(timeout=seconds)
+    except FutureTimeout:
+        raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s") from None
+
+
+class StopWaiting(DeadlineExceeded):
+    """C10: the run was asked to stop and stopped waiting for a step still running (its result is discarded)."""
+
+
+class PublicationPending(DeadlineExceeded):
+    """The caller stopped waiting while the library was publishing. The outcome is still unknown."""
+
+
+# A watched save and its caller race for this one decision. Cancellation wins until the
+# library is ready to publish. After that cancellation cannot undo a write.
+_commit: contextvars.ContextVar[Future | None] = contextvars.ContextVar("commit", default=None)
+_tool_end: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_end", default=None)
+
+
+def tool_remaining() -> float:
+    end = _tool_end.get()
+    return float("inf") if end is None else max(0.0, end - time.monotonic())
+
+
+def begin_commit() -> None:
+    gate = _commit.get()
+    if gate is not None and (not tool_remaining() or not gate.set_running_or_notify_cancel()):
+        raise DeadlineExceeded("the step ended before publication")
+
+
+def committed(result: dict) -> None:
+    """The durable answer, available if optional proof work outlives the step."""
+    gate = _commit.get()
+    if gate is not None and gate.running():
+        gate.set_result(result)
+
+
+def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, poll: float,
+                stopped: Callable[[], bool], linger: float, filing: bool = False) -> T:
+    """run_with_time_limit that also looks every `poll` seconds whether the run was asked to stop (`stopped()`,
+    which may also tell the step to end: a desktop turn's Executor.stop). Once it was, the step gets `linger` seconds
+    more to return (a desktop turn letting go of what it holds); then StopWaiting. `seconds` None: no time limit.
+    A call still queued for a worker when the run stops, or when the limit passes, is cancelled: it never starts
+    later (a step that already started must clean up after itself: `Scout._adopt_desktop`)."""
+    import time as _time
+    end = None if seconds is None else _time.monotonic() + seconds
+    gate = Future() if filing else None
+
+    def work():
+        token = _commit.set(gate)
+        clock_token = _tool_end.set(end)
+        try:
+            return fn(*args)
+        finally:
+            _tool_end.reset(clock_token)
+            _commit.reset(token)
+
+    future = _POOL.submit(work)
+    asked_at = None
+    while True:
+        if asked_at is None and stopped():
+            asked_at = _time.monotonic()
+            if future.cancel():                 # never started: nothing to wait for
+                raise StopWaiting("the run was asked to stop before this step started; it never ran")
+        limits = [x for x in (end, None if asked_at is None else asked_at + linger) if x is not None]
+        left = min(limits) - _time.monotonic() if limits else None
+        if left is not None and left <= 0:
+            if gate is not None and not gate.cancel():
+                if gate.done():
+                    return gate.result()
+                if future.done():
+                    return future.result()
+                reason = "Stop requested" if asked_at is not None else "Step deadline reached"
+                raise PublicationPending(f"{reason} during publication. The save may still complete. "
+                                         "Check the library before retrying or reporting the outcome.")
+            future.cancel()
+            if asked_at is not None:
+                raise StopWaiting(f"the run was asked to stop; stopped waiting for this step after {linger:g}s")
+            raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s")
+        try:
+            return future.result(timeout=poll if left is None else min(poll, left))
+        except FutureTimeout:
+            continue

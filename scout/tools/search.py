@@ -15,6 +15,7 @@ import asyncio
 import random
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 from urllib.parse import parse_qs, quote_plus, urlencode, urlparse, urlunparse
 
@@ -314,24 +315,28 @@ def resolve_tor(cfg: BrowserConfig, tor: bool | None) -> tuple[str, bool]:
             raise TorChoiceRequired(
                 "Tor mode is 'ask': ask the user whether to search through Tor (on/off) "
                 "before searching, then pass tor=True or tor=False.")
-        tor = mode == "on"
+        tor = mode in ("on", "prefer")        # V2 N1: prefer = tor first
     if tor and not cfg.search.tor_profile:
         raise TorChoiceRequired("Tor was requested but config/browsers.yaml sets no search.tor_profile.")
     return (cfg.search.tor_profile if tor else cfg.search.profile), bool(tor)
 
 
 async def web_search(query: str, want: int | None = None, *, tor: bool | None = None,
-                     ask: AskTor | None = None, profile: str | None = None) -> SearchOutcome:
+                     ask: AskTor | None = None, profile: str | None = None,
+                     scratch_dir: Path | None = None) -> SearchOutcome:
     """Open the search profile, run one query, close Scout's pages.
 
     tor:     True = through Tor, False = direct, None = use SCOUT_TOR.
     ask:     called when SCOUT_TOR=ask and tor is None; returns the user's answer.
              Without it, that case raises TorChoiceRequired.
     profile: an explicit profile overrides the Tor choice entirely.
+    scratch_dir: the task's scratch folder (Q4), for a temporary local profile's files.
     """
     cfg = load_browser_config()
     if profile:
-        used_tor = bool(cfg.profile(profile).proxy)
+        from ..site_profiles import routes_through_tor      # N2: a vpn profile has a proxy and is not Tor
+        cfg.profile(profile)
+        used_tor = routes_through_tor(cfg, profile)
     else:
         try:
             profile, used_tor = resolve_tor(cfg, tor)
@@ -339,7 +344,7 @@ async def web_search(query: str, want: int | None = None, *, tor: bool | None = 
             if ask is None:
                 raise
             profile, used_tor = resolve_tor(cfg, await ask())
-    async with open_browser(profile, cfg) as session:
+    async with open_browser(profile, cfg, **({"scratch_dir": scratch_dir} if scratch_dir else {})) as session:
         out = await search_with(session, query, cfg.search, want)
     out.tor = used_tor
     return out

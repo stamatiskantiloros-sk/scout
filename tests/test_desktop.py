@@ -124,9 +124,13 @@ def test_helper_refuses_bad_input(vm):
     with pytest.raises(Exception, match="http"):
         d.helper("desktop-start", "t2", "--url", "file:///etc/passwd")
     with pytest.raises(Exception, match="bad file name"):
-        d.helper("desktop-fetch", "t2", "../../etc/passwd")
-    with pytest.raises(Exception, match="unknown key"):
-        d.helper("desktop-act", "t2", "--key", "ctrl+alt+t")
+        d.helper("desktop-fetch", "t2", "../../etc/passwd", "--container-id", "a" * 64)
+    d.start("about:blank")
+    try:
+        with pytest.raises(Exception, match="unknown key"):
+            d.command("desktop-act", "--key", "ctrl+alt+t")
+    finally:
+        d.stop()
     (vm.state / "image").unlink()
     with pytest.raises(Exception, match="setup.sh"):
         d.helper("desktop-start", "t2", "--url", "https://example.org")
@@ -141,7 +145,7 @@ def test_vision_gates_on_the_desktop(vm):
     try:
         asked = []
         vt = vision.VisionTools(llm=Eyes(where={"x": 100, "y": 200, "label": "Send"}), screen=d.screen,
-                                approve=lambda s: asked.append(s) or False)
+                                approve=lambda s: asked.append(s.summary) or False)
         assert vt.call("vision_click", {"target": "the Send button"})["decision"] == "denied" and asked
         vt.llm.where = {"x": 100, "y": 200, "label": "Accept all"}
         assert "never accepts cookies" in vt.call("vision_click", {"target": "the cookie banner's button"})["error"]
@@ -219,9 +223,138 @@ def test_no_desktop_with_tor_on(vm):
     assert "Tor" in results(rec)[0]["error"] and not vm.containers.exists()
 
 
-def test_a_vm_without_the_desktop_is_reported_not_fatal(vm):
-    (vm.state / "image").unlink()
+def test_a_vm_without_the_desktop_is_reported_not_fatal(vm, monkeypatch):
+    (vm.state / "image").unlink()                  # V2 C4: a missing image is built first; here the build fails
+    monkeypatch.setenv("FAKE_PODMAN_BUILD_FAIL", "sh: podman: command not found")
     rec = scout([[call("desktop_open", url="https://example.org/app")], [call("finish", report="[partial]")],
                  [call("finish", report="[partial] no desktop on the VM")]], Eyes()).run()   # a failure: Scout asks once more
     out = results(rec)[0]
     assert "setup.sh" in out["error"] and "vision tools" in out["next"] and rec.status == "done"
+
+
+def test_a_missing_or_old_image_is_built_before_the_desktop_starts(vm):
+    """V2 C4: the image is Scout's to build (rootless podman, no sudo), once, before the container starts."""
+    from scout import desktop as d
+    (vm.state / "image").write_text("old")
+    dt = dmod.Desktop(profile(), "t9", notify=lambda s: None)
+    dt.start("https://example.org/")
+    try:
+        assert (vm.state / "image").read_text() == d.image_hash()
+        assert len((vm.state / "builds.log").read_text().splitlines()) == 1
+    finally:
+        dt.stop()
+    dt.start("https://example.org/")
+    dt.stop()
+    assert len((vm.state / "builds.log").read_text().splitlines()) == 1
+
+
+def test_reused_name_never_authorizes_access_or_cleanup(vm):
+    first = dmod.Desktop(profile(), "shared")
+    first.start("about:blank")
+    kept = {"name": first.name, **first.keep()}
+    first.stop()
+    second = dmod.Desktop(profile(), first.name)
+    second.start("about:blank")
+    try:
+        assert first.container != second.container
+        with pytest.raises(dmod.hosts.BrowserHostError, match="already running"):
+            dmod.Desktop(profile(), second.name).start("about:blank")
+        for action in (first.files, first.stop, lambda: dmod.Desktop.adopt(profile(), first.name, kept),
+                       lambda: dmod.Desktop.release_kept("shared", kept)):
+            with pytest.raises(dmod.hosts.BrowserHostError, match="container ID changed"):
+                action()
+        with pytest.raises(dmod.hosts.BrowserHostError, match="missing or invalid"):
+            dmod.Desktop.release_kept("shared", {**kept, "info": {}})
+        assert second.files() == []
+    finally:
+        second.stop()
+    removed = [args[-1] for args in map(json.loads, (vm.state / "calls.log").read_text().splitlines())
+               if args[0] == "rm"]
+    assert removed == [first.container, second.container]
+
+
+def test_file_handoff_preserves_verified_downloads_and_retries_copy_before_removal(vm, monkeypatch):
+    from scout import handoffs
+    from test_phase1 import FakeLLM, mock_client
+    from test_v2_stage2b import HANDOFF, TITLE, handed_over
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    desk = dmod.Desktop(profile(), dmod.desktop_name(rec.id))
+    desk.start("about:blank")
+    try:
+        rec.state["desktop"] = {"name": desk.name, "kept_for": h["id"], **desk.keep()}
+        rec.save()
+        folder = vm.containers / ("scout-desk-" + desk.name) / "Downloads"
+        (folder / "other.pdf").write_bytes(PDF)
+        (folder / "invalid.pdf").write_bytes(b"<html>Error</html>")
+        (folder / "unfinished.crdownload").write_bytes(b"partial")
+        (Path(h["drop"]) / "work.pdf").write_bytes(make_pdf(TITLE))
+        with monkeypatch.context() as m:
+            def failed_fetch(self, name):
+                raise OSError("copy interrupted")
+            m.setattr(dmod.Desktop, "fetch", failed_fetch)
+            [event], why = handoffs.check_task(rec)
+            assert event["ok"] and why and folder.exists() and not handoffs.open_ones(rec)
+        assert handoffs.check_task(rec) == ([], None)
+        assert not folder.exists() and "desktop" not in rec.state
+        [copy] = handoffs.desktop_downloads(TaskRecord.load(rec.id))
+        assert Path(copy.path).read_bytes() == PDF and copy.verified
+        assert list(rec.downloads.iterdir()) == [Path(copy.path)]
+        model = FakeLLM([[call("finish", report="[done]")]])
+        resumed = Scout(TaskRecord.load(rec.id), llm=model, client_factory=mock_client, verify=False)
+        resumed.run()
+        assert copy.path in resumed.downloads and copy.path in json.dumps(model.seen[0])
+        Path(copy.path).write_bytes(b"changed")
+        assert not handoffs.desktop_downloads(rec)
+    finally:
+        desk.stop()
+
+
+def test_oversized_download_kept_until_manual_export_and_release(vm, monkeypatch):
+    from scout import handoffs
+    from test_v2_stage2b import HANDOFF, TITLE, handed_over
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    desk = dmod.Desktop(profile(), dmod.desktop_name(rec.id))
+    desk.start("about:blank")
+    try:
+        rec.state["desktop"] = {"name": desk.name, "kept_for": h["id"], **desk.keep()}
+        rec.save()
+        folder = vm.containers / ("scout-desk-" + desk.name) / "Downloads"
+        large = folder / "large.pdf"
+        with large.open("wb") as stream:
+            stream.truncate(100_000_001)
+        (folder / "other.pdf").write_bytes(PDF)
+        (Path(h["drop"]) / "work.pdf").write_bytes(make_pdf(TITLE))
+        fetch = dmod.Desktop.fetch
+
+        def small_only(self, name):
+            assert name == "other.pdf"
+            return fetch(self, name)
+
+        monkeypatch.setattr(dmod.Desktop, "fetch", small_only)
+        [event], why = handoffs.check_task(rec)
+        assert event["ok"] and "100 MB" in why and desk.container in why and "podman cp" in why
+        assert "--release-desktop " + h["id"] in why and "resume " + rec.id in why
+        assert handoffs.check_task(TaskRecord.load(rec.id)) == ([], why)
+        assert large.stat().st_size == 100_000_001 and len(handoffs.desktop_downloads(rec)) == 1
+        large.rename(vm.state / "manual-export.pdf")
+        assert handoffs.release_desktop(rec, h["id"]) is None
+        assert handoffs.check_task(rec) == ([], None)
+        assert not folder.exists() and (vm.state / "manual-export.pdf").stat().st_size == 100_000_001
+    finally:
+        desk.stop()
+
+
+def test_copy_failure_does_not_hide_oversized_download_instructions(monkeypatch):
+    from types import SimpleNamespace
+    from scout import handoffs
+
+    def fail(*args):
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(dmod, "copy_download", fail)
+    desk = SimpleNamespace(container="desk", files=lambda: [
+        {"name": "other.pdf", "bytes": 10}, {"name": "large.pdf", "bytes": 100_000_001}])
+    with pytest.raises(handoffs.OversizedDownload, match="Export it too.*large.pdf.*podman cp"):
+        handoffs._preserve_downloads(TaskRecord.create("export", tor=False), desk)

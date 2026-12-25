@@ -65,6 +65,8 @@ class Playbook:
     params: dict[str, dict] = field(default_factory=dict)
     steps: list[dict] = field(default_factory=list)
     path: str = ""
+    kind: str = "browser"                  # V2 C9: "desktop" = a routine, replayed on the desktop (computer/routines.py)
+    apps: list[str] = field(default_factory=list)   # a desktop playbook's app (shown to the person; words match)
 
     def matches(self, objective: str) -> bool:
         o = objective.lower()
@@ -73,7 +75,8 @@ class Playbook:
         return bool(self.words) and all(w.lower() in o for w in self.words)
 
     def for_model(self) -> dict:
-        return {"name": self.name, "description": self.description,
+        return {"name": self.name, "description": self.description, **({"kind": self.kind} if self.kind != "browser"
+                                                                       else {}),
                 "params": {k: {kk: vv for kk, vv in v.items() if kk in ("description", "required", "type", "enum")}
                            for k, v in self.params.items()}}
 
@@ -89,7 +92,16 @@ def parse_playbook(data: dict, path: str = "") -> Playbook:
     steps = data.get("steps") or []
     if not isinstance(steps, list) or not steps:
         raise PlaybookError(f"{where}: needs a list of `steps`")
-    for i, s in enumerate(steps, 1):
+    kind = str(data.get("kind") or "browser")
+    if kind not in ("browser", "desktop"):
+        raise PlaybookError(f"{where}: kind is browser (the default) or desktop, not {kind!r}")
+    if kind == "desktop":                      # V2 C9: a routine's steps (scout/computer/routines.py)
+        from .computer import routines
+        try:
+            routines.check_steps(steps, where)
+        except routines.RoutineError as e:
+            raise PlaybookError(str(e)) from None
+    for i, s in enumerate(steps if kind == "browser" else [], 1):
         kinds = [k for k in s if k in STEP_KINDS] if isinstance(s, dict) else []
         if len(kinds) != 1:
             raise PlaybookError(f"{where}: step {i} must have exactly one of {', '.join(STEP_KINDS)}: {s!r}")
@@ -99,7 +111,7 @@ def parse_playbook(data: dict, path: str = "") -> Playbook:
     params = {k: (v if isinstance(v, dict) else {"description": str(v)}) for k, v in (data.get("params") or {}).items()}
     return Playbook(name=str(data["name"]), description=str(data.get("description") or ""),
                     urls=list(m.get("urls") or []), words=list(m.get("words") or []), params=params,
-                    steps=steps, path=path)
+                    steps=steps, path=path, kind=kind, apps=[str(a) for a in m.get("apps") or []])
 
 
 def load_playbooks(directory: Path | None = None) -> list[Playbook]:
@@ -127,6 +139,8 @@ def _norm(s: str) -> str:
 
 
 def _fits(el, kind: str) -> bool:
+    if kind == "password":                     # S3: only to say that a type step met a password field
+        return el.tag == "input" and el.type == "password"
     if kind == "type":
         return (el.tag == "textarea" or (el.tag == "input" and el.type in TEXT_INPUTS)
                 or el.role == "textbox") and el.type != "password"
@@ -242,7 +256,11 @@ def run_playbook(pb: Playbook, params: dict, call: Callable[[str, dict], Any], v
             a = arg if isinstance(arg, dict) else {"field": arg, "element": arg}
             label = a.get("field") or a.get("element") or ""
             el = find_element(view(), label, {"submit": "click"}.get(kind, kind))
-            if el is None:
+            if el is None and kind == "type" and find_element(view(), label, "password") is not None:
+                # S3: a playbook never types into a password field; sign_in fills one from the vault
+                error = (f"no type element labelled {label!r} on the page: it is a password field, and a playbook "
+                         "never types passwords. For a site in the vault use sign_in; otherwise hand_to_human")
+            elif el is None:
                 error = f"no {kind} element labelled {label!r} on the page"
             elif kind == "type":
                 last = call("browser_type", {"element_id": el.id, "text": str(a.get("text", ""))})
@@ -254,10 +272,13 @@ def run_playbook(pb: Playbook, params: dict, call: Callable[[str, dict], Any], v
             elif kind == "click":
                 last = call("browser_click", {"element_id": el.id})
             elif kind == "submit":
+                # S4: through click_submit, which tells the approval gate the element's names and its form's facts
                 last = call("click_submit", {"element_id": el.id,
                                              "action_summary": a.get("summary") or f'Click "{el.name}"'})
                 if isinstance(last, dict) and last.get("decision") == "denied":
                     error = "the approval was denied: nothing was submitted"
+        if error is None and isinstance(last, dict) and last.get("decision") == "denied":
+            error = "the approval was denied: nothing was clicked"   # S4: a click that pays or shows an ID, too
         if error is None and isinstance(last, dict) and last.get("error"):
             error = str(last["error"])
         if error:
@@ -309,7 +330,14 @@ def trace_from_actions(actions: list[dict], objective: str) -> dict:
 
 
 def write_trace(path: Path, actions: list[dict], objective: str) -> Path | None:
+    """The trace, in the task folder. S3: every value is scrubbed of the secrets sign_in used in the task (keys and
+    structure kept), so a draft promoted from it (scout/promote.py) never carries one."""
     if not actions:
         return None
-    path.write_text(yaml.safe_dump(trace_from_actions(actions, objective), sort_keys=False, allow_unicode=True))
+    from .redact import lookup
+    trace = trace_from_actions(actions, objective)
+    secrets = lookup(path.parent)
+    if secrets is not None:
+        trace = secrets.scrubbed(trace, skip=frozenset())
+    path.write_text(yaml.safe_dump(trace, sort_keys=False, allow_unicode=True))
     return path

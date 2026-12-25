@@ -164,6 +164,13 @@ def compacted(rec, *, titles: list[str], session_n: int) -> str:
         lines += ["", f"## Searches already run ({len(searches)})"]
         lines += [f"- {'[counter] ' if s.get('purpose') == 'counter' else ''}{s['query']} ({s.get('new', 0)} new results)"
                   for s in searches[-LIST_SEARCHES:]]
+    if getattr(rec, "targets", None):           # N6: the target contract outlives the transcript it was told in
+        from .targets import for_model
+        lines += ["", "## The target list", for_model(rec.targets)]
+    denied = getattr(rec, "denial_hints", None)
+    if denied:                                  # Q8: what the gates refused, so the next session does not retry it
+        from .hints import render
+        lines += ["", "## Refused by Scout's safety gates", render(denied)]
     lines += ["", f"Today is {date.today().isoformat()}. Look for what is new or still missing: follow the open leads "
               "and next searches in the notes, phrase searches differently from the ones above, and look for newer "
               "material (add the year or 'latest'). Call finish only when the whole objective is done."]
@@ -175,8 +182,11 @@ def archive_transcript(rec, n: int) -> Path:
     folder = rec.dir / "sessions"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"transcript-{n}.json"
+    from .redact import of_record                 # S3: no secret sign_in used; roles, ids and names kept
+    secrets = of_record(rec)
+    messages = secrets.scrub_messages(rec.messages) if secrets is not None else rec.messages
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rec.messages, ensure_ascii=False, indent=1))
+    tmp.write_text(json.dumps(messages, ensure_ascii=False, indent=1))
     tmp.replace(path)
     return path
 
@@ -185,7 +195,9 @@ def write_notes(rec, s: dict, notes: str) -> Path:
     folder = rec.dir / "sessions"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{s['n']}.md"
-    path.write_text(digest(s, notes) + "\n")
+    from .redact import of_record                 # S3: no secret sign_in used
+    secrets = of_record(rec)
+    path.write_text(digest(s, secrets.scrub(notes) if secrets is not None else notes) + "\n")
     return path
 
 
@@ -226,16 +238,26 @@ def skip(state: dict, reason: str) -> None:
     c["skipped"] = (c.get("skipped", []) + [{"at": time.time(), "reason": reason[:300]}])[-50:]
 
 
-def blocked_reason(rec) -> str | None:
-    """Why an unattended session must not start (it is skipped, and tried again next time)."""
+def blocked_reason(rec, desktop: str | None = None) -> str | None:
+    """Why an unattended session must not start (it is skipped, and tried again next time). `desktop` is the run's
+    own choice when the record holds none yet (an older record that takes `resume --desktop`: C11 #6)."""
     if rec.status in ("done", "failed"):
         return f"the task is {rec.status}; remove its schedule (python -m scout schedule --remove {rec.id})"
-    if rec.status == "needs_human":
+    if rec.status == "stopped":                              # C10: a person stopped it; only a person resumes it
+        who = (rec.state.get("stopped") or {}).get("who") or "someone"
+        return f"the task was stopped by {who} (scout stop); resume it by hand to continue"
+    if rec.status == "needs_human" or getattr(rec, "pause_reason", None) == "handoff":
         return "the task waits for a person (a hand-off); run it by hand after doing what it asked"
-    if campaign(rec.state).get("ended"):
-        return f"the campaign has ended ({campaign(rec.state)['ended']})"
+    if getattr(rec, "pause_reason", None) == "approval":   # an action waits for the person's yes or no
+        return "the task waits for a person's approval; resume it by hand to answer it"
+    ended = rec.state.get("campaign", {}).get("ended")      # read only: a plain task gets no campaign entry
+    if ended:
+        return f"the campaign has ended ({ended})"
     if rec.tor is None:
         return "the Tor choice was never made for this task"
+    if (getattr(rec, "desktop", None) or desktop) == "local":    # C11: a person's own desktop, no one watching
+        return ("the task uses your own desktop (--desktop local), and Scout acts there only while you can see it "
+                "and take over; run it by hand")
     return None
 
 
@@ -247,18 +269,23 @@ def preflight(rec, *, llm_factory: Any = None, host_check: Any = None) -> str | 
     except Exception as e:  # noqa: BLE001
         return f"the model server did not answer ({type(e).__name__}: {str(e)[:120]})"
     try:
-        (host_check or _browser_host_answers)(bool(rec.tor))
+        if host_check is not None:
+            host_check(bool(rec.tor))
+        else:
+            _browser_host_answers(bool(rec.tor), getattr(rec, "slot", None))
     except Exception as e:  # noqa: BLE001
         return f"the browser host did not answer ({type(e).__name__}: {str(e)[:160]})"
     return None
 
 
-def _browser_host_answers(tor: bool) -> None:
+def _browser_host_answers(tor: bool, slot: str | None = None) -> None:
+    """The host of the task's browser answers: its site profile's (V2 S1 --slot) when it has one, else the search
+    profile's for its Tor choice."""
     import asyncio
     from .browser import load_browser_config
     from .browser.hosts import run_helper
     cfg = load_browser_config()
-    name = cfg.search.tor_profile if tor and cfg.search.tor_profile else cfg.search.profile
+    name = slot or (cfg.search.tor_profile if tor and cfg.search.tor_profile else cfg.search.profile)
     profile = cfg.profile(name)
     if profile.host.kind == "local":
         return

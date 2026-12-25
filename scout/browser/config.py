@@ -15,7 +15,7 @@ from ..config import ROOT
 DEFAULT_FILE = ROOT / "config" / "browsers.yaml"
 BROWSERS = ("brave", "chrome", "chromium")
 ENGINES = ("duckduckgo", "brave", "google")
-TOR_MODES = ("ask", "on", "off")
+TOR_MODES = ("ask", "on", "off", "prefer")   # V2 N1: short forms of the routes (scout/routes.py)
 WHERE_MODES = ("vm", "local")
 
 
@@ -31,9 +31,9 @@ class Host:
 
     @property
     def ssh_opts(self) -> list[str]:
-        if not self.identity_file:
-            return []
-        return ["-i", os.path.expanduser(self.identity_file), "-o", "IdentitiesOnly=yes"]
+        from ..vms import known_hosts_opts        # V2 N13: a host key Scout recorded for a VM it manages
+        identity = ["-i", os.path.expanduser(self.identity_file), "-o", "IdentitiesOnly=yes"] if self.identity_file else []
+        return identity + known_hosts_opts(self.address if self.kind == "ssh" else None)
 
     @property
     def target(self) -> str:
@@ -54,18 +54,30 @@ class Profile:
     extensions: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
     stop_on_exit: bool = False
+    # V2 S1: set on a site profile only (scout/site_profiles.py): the profile it copies, its sites (stored domains,
+    # scout/sitematch.py: each matches itself and its subdomains) and, on a local host, its own persistent data folder under SCOUT_HOME.
+    base: str | None = None
+    sites: tuple[str, ...] = ()
+    data_dir: str | None = None
+    # V2 N2: set on a vpn profile derived for one region (scout/vpn.py derive_profiles): the region its proxy exits in.
+    vpn_region: str | None = None
 
 
 @dataclass(frozen=True)
 class SearchConfig:
     profile: str                        # profile for direct (non-Tor) searches
     tor_profile: str | None = None      # profile whose traffic goes through Tor
-    tor: str = "ask"                    # default Tor mode: ask | on | off
+    tor: str = "ask"                    # default Tor mode: ask | on | off | prefer (= tor, then direct; V2 N1)
     engines: tuple[str, ...] = ENGINES
     results_wanted: int = 10
     max_pages_per_engine: int = 3
     pause_seconds: tuple[float, float] = (2.0, 5.0)
     where: str = "vm"                   # where the browsers run: vm | local
+    tor_profiles: tuple[str, ...] = ()  # every profile configured as a Tor profile (vm and local pair)
+    vpn_profile: str | None = None      # V2 N2: the vpn route's browser profile (research-vpn, on the VM); None in
+    #                                     local mode (the VPN runs on the VM only)
+    vpn_profiles: tuple[str, ...] = ()  # V2 N2: every profile configured for the vpn route (also in local mode: its
+    #                                     host is where the VPN container runs, scout/vpn.py's vpn_host)
 
 
 @dataclass(frozen=True)
@@ -107,10 +119,12 @@ def expand_env(value):
 
 
 def load_browser_config(path: str | os.PathLike | None = None) -> BrowserConfig:
+    """config/browsers.yaml (or SCOUT_BROWSERS_FILE) with the user's site profiles merged in (V2 S1)."""
     load_dotenv(ROOT / ".env", override=False)
     path = Path(path or os.getenv("SCOUT_BROWSERS_FILE") or DEFAULT_FILE)
     raw = expand_env(yaml.safe_load(path.read_text()) or {})
-    return parse_browser_config(raw, source=path)
+    from .. import site_profiles, vpn
+    return site_profiles.merge(vpn.derive_profiles(parse_browser_config(raw, source=path)))
 
 
 def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfig:
@@ -167,6 +181,10 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
     tor_profile = s.get("tor_profile") or None
     if tor_profile and tor_profile not in profiles:
         raise err(f"search: unknown tor_profile {tor_profile!r}")
+    vpn_profile = s.get("vpn_profile") or None          # V2 N2: research-vpn, on the VM
+    if vpn_profile and vpn_profile not in profiles:
+        raise err(f"search: unknown vpn_profile {vpn_profile!r}")
+    vpn_profiles = (vpn_profile,) if vpn_profile else ()
 
     # Where the browsers run: the VM over SSH (the default, isolated) or this
     # machine. Local mode is only a different pair of search profiles; every
@@ -188,11 +206,13 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
 
     local_profile = local_profile_key("local_profile")
     local_tor_profile = local_profile_key("local_tor_profile")
+    tor_profiles = tuple(dict.fromkeys(n for n in (tor_profile, local_tor_profile) if n))
     if where_mode == "local":
         if not local_profile:
             raise err("search: local_profile is required when where is 'local'")
         search_profile = local_profile
         tor_profile = local_tor_profile
+        vpn_profile = None                               # N2: the VPN's browser runs on the VM only
 
     tor_mode = str(s.get("tor", "ask") or "ask").strip().lower()
     if tor_mode not in TOR_MODES:
@@ -204,5 +224,6 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
     search = SearchConfig(profile=search_profile, tor_profile=tor_profile, tor=tor_mode, engines=engines,
                           results_wanted=int(s.get("results_wanted", 10)),
                           max_pages_per_engine=int(s.get("max_pages_per_engine", 3)),
-                          pause_seconds=(pause[0], pause[-1]), where=where_mode)
+                          pause_seconds=(pause[0], pause[-1]), where=where_mode, tor_profiles=tor_profiles,
+                          vpn_profile=vpn_profile, vpn_profiles=vpn_profiles)
     return BrowserConfig(hosts=hosts, profiles=profiles, search=search, source=source)

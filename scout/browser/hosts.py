@@ -36,8 +36,14 @@ LINUX_BINARIES = {
     "chromium": ["chromium", "chromium-browser"],
 }
 LOCAL_PROFILES = Path(os.getenv("SCOUT_LOCAL_PROFILES", Path.home() / ".scout" / "profiles"))
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3"]
+# Every ssh call Scout makes (AGENTS.md rule 8): batch mode (no prompt of any kind) and strict host-key checking, so
+# no ssh_config setting (StrictHostKeyChecking=no or accept-new) can make a run accept a new or changed host key. A
+# new VM's key is added by the person, after comparing fingerprints (docs/SETUP.md §11.1), or (V2 N13) by Scout for a
+# VM it manages: a key it generated before the VM's first boot, or one read through the guest agent when none is known
+# (Scout's own known_hosts in SCOUT_HOME, passed by Host.ssh_opts). The target always comes after "--", so a host or
+# user that begins with "-" can never be read as an option.
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
 
 
 class BrowserHostError(RuntimeError):
@@ -60,6 +66,9 @@ class Endpoint:
                 await fn()
             except Exception as e:  # noqa: BLE001 - cleanup must not mask the real error
                 print(f"[scout.browser] cleanup failed: {e}", file=sys.stderr)
+
+
+LAUNCH_SECONDS = 30.0      # how long a local browser just started may take to answer on its debugging port
 
 
 def free_port() -> int:
@@ -144,7 +153,24 @@ def browser_args(profile: Profile, port: int, data_dir: Path) -> list[str]:
     return args + list(profile.flags)
 
 
-async def start_local(profile: Profile, chromium_path: str | None = None) -> Endpoint:
+SOCKET_PATH_LIMIT = 108       # sockaddr_un.sun_path on Linux
+SOCKET_PATH_TAIL = 64         # "/.org.chromium.Chromium.XXXXXX/SingletonSocket" is 46 bytes; other builds differ a little
+
+
+def browser_tmpdir_fits(data_dir: Path) -> bool:
+    """Q4: may the browser's own temp files (TMPDIR) go inside this profile folder? A Chromium browser makes its
+    singleton socket at <TMPDIR>/<its folder>/SingletonSocket and, except on macOS (whose builds allow long
+    paths), aborts at start when that path does not fit a Unix socket address. A task folder is usually too deep
+    for that on Linux: the browser's own temp files then stay in the system temp folder."""
+    if sys.platform == "darwin":
+        return True
+    return len(os.fsencode(str(data_dir))) + SOCKET_PATH_TAIL < SOCKET_PATH_LIMIT
+
+
+async def start_local(profile: Profile, chromium_path: str | None = None, temp_root: Path | None = None) -> Endpoint:
+    """temp_root (Q4): where a temporary profile (stop_on_exit) keeps its data, its log and, where the path allows
+    (browser_tmpdir_fits), the browser's own temp files: the task's scratch folder. Without it, the system temp
+    folder (a browser started outside a task)."""
     # Reuse a browser already listening on the profile's port: that is how an
     # existing local session is attached to.
     if profile.port:
@@ -155,10 +181,20 @@ async def start_local(profile: Profile, chromium_path: str | None = None) -> End
             pass
 
     port = profile.port or free_port()
-    temp = profile.stop_on_exit
-    data_dir = Path(tempfile.mkdtemp(prefix=f"scout-{profile.name}-")) if temp else LOCAL_PROFILES / profile.name
-    data_dir.mkdir(parents=True, exist_ok=True)
+    # A site profile (V2 S1) keeps its data in its own folder under SCOUT_HOME, also when its base stops the
+    # browser at the end of a task: stop_on_exit then stops the browser and keeps the data.
+    temp = profile.stop_on_exit and not profile.data_dir
+    if temp and temp_root is not None:
+        Path(temp_root).mkdir(parents=True, exist_ok=True)
+    data_dir = (Path(tempfile.mkdtemp(prefix=f"scout-{profile.name}-", dir=temp_root)) if temp
+                else Path(profile.data_dir) if profile.data_dir else LOCAL_PROFILES / profile.name)
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700 if profile.data_dir else 0o777)
+    if profile.data_dir:                       # a site profile's cookies and sign-ins: private, whatever the umask
+        for folder in (data_dir.parent, data_dir):
+            os.chmod(folder, 0o700)
     env = dict(os.environ, TZ=profile.timezone)
+    if temp and temp_root is not None and browser_tmpdir_fits(data_dir):
+        env["TMPDIR"] = str(data_dir)          # the browser's own temp files go with its profile, removed on stop
     # Browser output goes to a file: an unread pipe fills up and stalls the browser.
     log_path = data_dir.parent / f"{data_dir.name}.log"
     log = open(log_path, "ab")
@@ -169,7 +205,8 @@ async def start_local(profile: Profile, chromium_path: str | None = None) -> End
     finally:
         log.close()
     try:
-        ver = await wait_for_cdp(port, proc=proc, what=f"{profile.browser} ({profile.name}); log {log_path}")
+        ver = await wait_for_cdp(port, timeout=LAUNCH_SECONDS, proc=proc,
+                                 what=f"{profile.browser} ({profile.name}); log {log_path}")
     except BaseException:
         await _terminate(proc)
         raise
@@ -187,12 +224,26 @@ async def start_local(profile: Profile, chromium_path: str | None = None) -> End
 
 # -- ssh ---------------------------------------------------------------------
 
+# V2 N13: the helper runs as the Scout user, so Scout updates it in that user's own ~/.local/bin over its everyday ssh
+# (no root). A host whose helper is the standard one calls that copy when it is there, else the one configured
+# (setup.sh makes /usr/local/bin/scout-browser a link to it).
+STANDARD_HELPERS = ("/usr/local/bin/scout-browser", "scout-browser")
+PREFER_USER_HELPER = 'h="$HOME/.local/bin/scout-browser"; [ -x "$h" ] || h="$0"; exec "$h" "$@"'
+
+
+def helper_remote(host, *args: str) -> str:
+    """The remote command line that runs the host's helper with these arguments."""
+    if host.helper in STANDARD_HELPERS:
+        return shlex.join(["sh", "-c", PREFER_USER_HELPER, host.helper, *args])
+    return shlex.join([host.helper, *args])
+
+
 async def run_helper(profile: Profile, *args: str, timeout: float = 60.0) -> dict:
     """Run `scout-browser <args>` on the profile's host over SSH; return its JSON."""
     host = profile.host
-    remote = shlex.join([host.helper, *args])
+    remote = helper_remote(host, *args)
     proc = await asyncio.create_subprocess_exec(
-        "ssh", *SSH_OPTS, *host.ssh_opts, host.target, remote,
+        "ssh", *SSH_OPTS, *host.ssh_opts, "--", host.target, remote,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
@@ -234,7 +285,7 @@ async def start_ssh(profile: Profile) -> Endpoint:
     local_port = free_port()
     tunnel = await asyncio.create_subprocess_exec(
         "ssh", *SSH_OPTS, *profile.host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
-        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{profile.port}", profile.host.target,
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{profile.port}", "--", profile.host.target,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     try:
         ver = await wait_for_cdp(local_port, timeout=20, proc=tunnel, what=f"ssh tunnel to {profile.host.name}")
@@ -253,9 +304,10 @@ async def start_ssh(profile: Profile) -> Endpoint:
     return ep
 
 
-async def start_profile(profile: Profile, chromium_path: str | None = None) -> Endpoint:
+async def start_profile(profile: Profile, chromium_path: str | None = None,
+                        temp_root: Path | None = None) -> Endpoint:
     if profile.host.kind == "local":
-        return await start_local(profile, chromium_path)
+        return await start_local(profile, chromium_path, temp_root=temp_root)
     return await start_ssh(profile)
 
 
@@ -267,7 +319,7 @@ async def ssh_run(profile: Profile, argv: list[str], *, timeout: float = 120.0,
     Used for browser downloads: the browser saves the file on the VM, Scout copies it back over SSH."""
     host = profile.host
     proc = await asyncio.create_subprocess_exec(
-        "ssh", *SSH_OPTS, *host.ssh_opts, host.target, shlex.join(argv),
+        "ssh", *SSH_OPTS, *host.ssh_opts, "--", host.target, shlex.join(argv),
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)

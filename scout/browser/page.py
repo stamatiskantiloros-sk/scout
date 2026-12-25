@@ -8,7 +8,11 @@ ids. Alongside the elements: title, URL, a main-text excerpt, forms, and
 whether a cookie/consent banner or a dialog seems to be open.
 
 Safety: password fields are listed (the agent must know they exist so it can
-hand sign-ins to the human) but their values are never read.
+use sign_in or hand sign-ins to the human) but their values are never read; nor
+are the values of one-time-code and sign-in user-name fields, or of any field
+sign_in filled (S3); on a sign-in page (a password field on it, or a site
+sign_in used: `wide_secrets`) nor those of e-mail, user, login, code, 2fa and
+verification fields.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from typing import Any
 from playwright.async_api import Page
 
 SNAPSHOT_JS = r"""
-(maxElements) => {
+(maxElements, wideSecrets) => {
   const isVisible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
@@ -27,12 +31,34 @@ SNAPSHOT_JS = r"""
     return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05;
   };
   const text = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  // A label's (or a labelled-by target's) text from its own text nodes, never from inside a field: an input, a text
+  // area, a select or an editable area in it is skipped with all it holds (as _ownText in agent_tools.FORM_JS).
+  const ownText = (root) => {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === Node.TEXT_NODE) { out.push(c.nodeValue); continue; }
+        if (c.nodeType !== Node.ELEMENT_NODE) continue;
+        if (['INPUT', 'TEXTAREA', 'SELECT', 'SCRIPT', 'STYLE', 'TEMPLATE'].includes(c.tagName) || c.isContentEditable) continue;
+        const display = getComputedStyle(c).display || 'inline';
+        if (display === 'none') continue;
+        const block = !display.startsWith('inline');
+        if (block) out.push(' ');
+        walk(c);
+        if (block) out.push(' ');
+      }
+    };
+    if (root && !root.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(root.tagName)) walk(root);
+    return text(out.join(''));
+  };
   const labelFor = (el) => {
     const aria = el.getAttribute('aria-label'); if (aria) return text(aria);
     const by = el.getAttribute('aria-labelledby');
-    if (by) { const t = by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '); if (text(t)) return text(t); }
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l && text(l.innerText)) return text(l.innerText); }
-    const wrap = el.closest('label'); if (wrap && text(wrap.innerText)) return text(wrap.innerText);
+    if (by) { const r = el.getRootNode(); const get = (id) => (r && r.getElementById) ? r.getElementById(id) : document.getElementById(id);
+              const t = by.split(/\s+/).map(get).filter(Boolean).map(ownText).join(' '); if (text(t)) return text(t); }
+    const own = el.labels ? [...el.labels].map(ownText).filter(Boolean) : [];
+    if (own.length) return text(own[0]);
+    const wrap = el.closest('label'); if (wrap && ownText(wrap)) return ownText(wrap);
     if (el.placeholder) return text(el.placeholder);
     if (el.title) return text(el.title);
     if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(el.type)) return text(el.value);
@@ -45,6 +71,8 @@ SNAPSHOT_JS = r"""
   const sel = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], ' +
               '[role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=option], [role=switch], ' +
               '[contenteditable=""], [contenteditable=true], [onclick]';
+  const WIDE = /user|login|e-?mail|otp|code|2fa|verif/i;
+  const signInPage = !!wideSecrets || !!document.querySelector('input[type=password i]');
   let next = Number(document.documentElement.getAttribute('data-scout-next') || '1');
   const elements = [];
   for (const el of document.querySelectorAll(sel)) {
@@ -57,17 +85,46 @@ SNAPSHOT_JS = r"""
     const item = {id, tag, role: el.getAttribute('role') || null, type, name: labelFor(el),
                   disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'};
     if (tag === 'a') item.href = el.href;
-    if (type === 'password') item.value = el.value ? '(filled)' : '';
+    // S3: a password, a one-time code, a sign-in user name or any field sign_in filled (data-scout-secret): only
+    // whether it is filled, never its value.
+    // On a sign-in page (a password field on it, or a page of a site sign_in used in this task: wideSecrets), also
+    // e-mail fields and fields whose name, id or autocomplete says user, login, email, otp, code, 2fa or verif.
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    const said = [el.getAttribute('name'), el.getAttribute('id'), el.getAttribute('autocomplete')].join(' ');
+    const secret = type === 'password' || el.hasAttribute('data-scout-secret') ||
+                   ['username', 'one-time-code', 'current-password', 'new-password'].some(t => ac.includes(t)) ||
+                   (signInPage && tag === 'input' && (type === 'email' || WIDE.test(said)));
+    if (secret) item.value = el.value ? '(filled)' : '';
     else if (tag === 'input' && ['checkbox', 'radio'].includes(type)) item.checked = el.checked;
-    else if (tag === 'input' || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
+    else if ((tag === 'input' && type !== 'image') || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
     if (tag === 'select') {
       item.options = [...el.options].slice(0, 40).map(o => text(o.text));
       item.value = el.selectedIndex >= 0 ? text(el.options[el.selectedIndex].text) : '';
     }
     if (el.required) item.required = true;
     const form = el.form || el.closest('form');
-    if (form) { if (!form.hasAttribute('data-scout-form')) form.setAttribute('data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = form.getAttribute('data-scout-form'); }
+    // A form's own methods and properties can be shadowed by its controls' names (<input name="method">):
+    // read them through the prototypes.
+    if (form) { const E = Element.prototype; if (!E.hasAttribute.call(form, 'data-scout-form')) E.setAttribute.call(form, 'data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = E.getAttribute.call(form, 'data-scout-form'); }
     elements.push(item);
+  }
+  // N11 live (OpenAlex, 2026-12-24): a framework's click handler (Vue, React) leaves no attribute, so a menu entry
+  // that is a plain div was not listed. Elements the page shows as clickable (cursor: pointer) are listed too: the
+  // outermost one only, with a name, never inside or around an element listed above. At most POINTER_SCAN looked at.
+  const POINTER_SCAN = 4000;
+  let scanned = 0;
+  for (const el of document.querySelectorAll('div, span, li, td, label, p, img')) {
+    if (elements.length >= maxElements || scanned++ >= POINTER_SCAN) break;
+    if (el.closest(sel) || el.querySelector(sel)) continue;
+    const parent = el.parentElement;
+    if (getComputedStyle(el).cursor !== 'pointer' || (parent && getComputedStyle(parent).cursor === 'pointer')) continue;
+    if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
+    const name = labelFor(el);
+    if (!name) continue;
+    let id = el.getAttribute('data-scout-id');
+    if (!id) { id = 'e' + next++; el.setAttribute('data-scout-id', id); }
+    elements.push({id, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || null, type: null, name,
+                   disabled: el.getAttribute('aria-disabled') === 'true'});
   }
   document.documentElement.setAttribute('data-scout-next', String(next));
   const main = document.querySelector('main, article, [role=main]') || document.body;
@@ -88,8 +145,11 @@ SNAPSHOT_JS = r"""
   }
   return {url: location.href, title: document.title, elements,
           text: text(main ? main.innerText : '').slice(0, 6000),
-          forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => ({id: f.getAttribute('data-scout-form'),
-                  action: f.action || null, method: (f.method || 'get').toLowerCase()})),
+          forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => {
+                  const attr = (a) => Element.prototype.getAttribute.call(f, a);
+                  let action = null;
+                  try { action = new URL(attr('action') || '', document.baseURI).href; } catch (e) { action = null; }
+                  return {id: attr('data-scout-form'), action, method: (attr('method') || 'get').toLowerCase()}; }),
           cookie_banner: banner, dialog_open: dialog, truncated: elements.length >= maxElements, visual};
 }
 """
@@ -160,7 +220,8 @@ class PageView:
         if self.dialog_open:
             out["dialog_open"] = True
         if self.has_password_field():
-            out["sign_in"] = "This page asks for a password: hand sign-ins to the human (hand_to_human)."
+            out["sign_in"] = ("This page asks for a password: for a site in the vault use sign_in; otherwise hand the "
+                              "sign-in to the human (hand_to_human).")
         if self.truncated:
             out["note"] = "Only the first elements are listed; scroll or read for more."
         if self.visual:
@@ -171,8 +232,10 @@ class PageView:
         return out
 
 
-async def snapshot(page: Page, max_elements: int = 150) -> PageView:
-    raw = await page.evaluate(SNAPSHOT_JS, max_elements)
+async def snapshot(page: Page, max_elements: int = 150, wide_secrets: bool = False) -> PageView:
+    """The page model. `wide_secrets` (S3): the page belongs to a site sign_in used in this task, so e-mail,
+    user-name and code fields show only whether they are filled (as on any page with a password field)."""
+    raw = await page.evaluate(f"(a) => ({SNAPSHOT_JS.strip()})(a[0], a[1])", [max_elements, bool(wide_secrets)])
     els = [Element(**{k: v for k, v in e.items() if k in Element.__dataclass_fields__}) for e in raw["elements"]]
     return PageView(url=raw["url"], title=raw["title"], elements=els, text=raw["text"], forms=raw["forms"],
                     cookie_banner=raw["cookie_banner"], dialog_open=raw["dialog_open"], truncated=raw["truncated"],

@@ -116,6 +116,7 @@ def test_step_budget_ends_with_a_final_report_and_partial_status():
     searches = [[call("search_papers", query=f"q{i}", source="crossref")] for i in range(3)]
     final = [call("finish", report="[partial] saved 1 of 5 papers")]
     rec, llm = run([save] + searches + [final], max_steps=4)
+    llm.calls = [c for c in llm.calls if c["tools"]]              # planner turns (Q6's check after them has none)
     assert rec.status == "partial" and "[partial]" in rec.report
     assert llm.calls[-1]["tools"] == ["finish"]                   # the last turn could only report
     assert any("Budget almost used" in n for n in user_nudges(llm))
@@ -156,10 +157,28 @@ def test_model_outage_pauses_task_as_waiting_and_resume_continues():
     assert again.status == "done" and "after resume" in again.report
 
 
-def test_truncated_empty_answer_is_retried_with_bigger_budget():
+def test_a_truncated_answer_at_the_maximum_is_not_retried_with_a_bigger_budget():
+    """The budget is the model's maximum by default (scout/budgets.py): a cut-off answer stays an empty answer
+    (rule 2) and is not asked again with a bigger budget, since there is none; the next turn goes on."""
+    from scout.budgets import DEFAULT_MAX_TOKENS
     rec, llm = run([("cut", ""), [call("finish", report="[done]")]])
     assert rec.status == "done"
-    assert [c["max_tokens"] for c in llm.calls] == [2048, 4096]
+    assert [c["max_tokens"] for c in llm.calls] == [DEFAULT_MAX_TOKENS, DEFAULT_MAX_TOKENS]
+    from scout import trace
+    assert any("cut off at max_tokens=65536; not retried" in (e.get("text") or "") for e in trace.read(rec.dir))
+
+
+def test_a_truncated_answer_below_the_ceiling_doubles_up_to_the_ceiling(monkeypatch):
+    """A number in the table, below the ceiling (SCOUT_MAX_TOKENS here): a cut-off answer doubles, never above the
+    ceiling, and stops there."""
+    from scout import budgets
+    monkeypatch.setenv("SCOUT_MAX_TOKENS", "5000")
+    monkeypatch.setitem(budgets.BUDGETS, "planner-turn", budgets.Budget("planner", 2048))
+    rec, llm = run([("cut", ""), ("cut", ""), [call("finish", report="[done]")]])
+    assert rec.status == "done"
+    assert [c["max_tokens"] for c in llm.calls] == [2048, 4096, 5000]
+    rec, llm = run([("cut", ""), ("cut", ""), ("cut", ""), [call("finish", report="[done]")]])
+    assert [c["max_tokens"] for c in llm.calls] == [2048, 4096, 5000, 2048]     # at the ceiling: the next turn
 
 
 def test_permanent_model_error_is_not_swallowed():
@@ -189,10 +208,14 @@ def test_paper_search_reports_when_every_source_fails():
 
 
 def test_pdf_download_falls_back_to_openalex_location():
+    """V2 F2 changed the order: with a DOI known, the free copy OpenAlex lists comes before the publisher's URL, so
+    the paywalled page is never asked."""
     pdf = make_pdf("Hydrogen Blending Study")
+    asked = []
 
     def h(request):
         u = request.url
+        asked.append(u.path)
         if u.path == "/paywalled.pdf":
             return httpx.Response(200, text="<!doctype html><html><title>Sign in</title>" + "x" * 400,
                                   headers={"content-type": "text/html"})
@@ -207,8 +230,9 @@ def test_pdf_download_falls_back_to_openalex_location():
                   [call("finish", report="[done]")]], transport_handler=h)
     s = rec.steps[0]
     assert s.ok, s.summary
-    assert "repo.example/oa.pdf" in s.summary and "failed_first" in s.summary
-    assert list((rec.dir / "downloads").glob("*.html")) == []          # the unverified page was not kept
+    assert "repo.example/oa.pdf" in s.summary and "failed_first" not in s.summary
+    assert "/paywalled.pdf" not in asked                                # the free copy first: the publisher not asked
+    assert list((rec.dir / "downloads").glob("*.html")) == []
 
 
 def test_pdf_found_via_landing_page_citation_meta():
@@ -285,6 +309,6 @@ def test_a_cut_off_turn_past_the_deadline_is_not_retried():
               model_policy=fast_policy())
     s.deadline = Deadline(60, clock=lambda: now[0])
     rec = s.run()
-    assert [c["max_tokens"] for c in llm.calls] == [2048, 4096]       # no 4096 retry of the research turn
+    assert len(llm.calls) == 2                                         # no retry of the research turn
     assert llm.calls[1]["tools"] == ["finish"]                         # the second call is the closing report
     assert rec.status in ("partial", "done", "failed") and "out of time" in rec.report

@@ -21,10 +21,15 @@ command -v apt-get >/dev/null || { echo "This script needs a Debian or Ubuntu sy
 
 say() { printf '\n== %s\n' "$*"; }
 
+# A migrated VM must have both of its binds before installing or starting anything.
+if [[ -x /usr/local/sbin/scout-check-mounts ]]; then
+  /usr/local/sbin/scout-check-mounts
+fi
+
 say "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q curl gnupg ca-certificates python3 \
+apt-get install -y -q curl gnupg ca-certificates python3 openssh-server \
   xvfb fluxbox x11vnc novnc websockify tor \
   fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation
 
@@ -55,7 +60,12 @@ if [[ -f "$HERE/authorized_keys" ]]; then
 fi
 
 say "scout-browser helper"
-install -m 0755 "$HERE/scout-browser" /usr/local/bin/scout-browser
+# V2 N13: the helper runs as $SCOUT_USER, so it lives in that user's own ~/.local/bin: Scout updates it there over its
+# everyday ssh, with no privilege. /usr/local/bin/scout-browser is a link to it (an older install's copy is replaced).
+HELPER_DIR="/home/$SCOUT_USER/.local/bin"
+install -d -m 0755 -o "$SCOUT_USER" -g "$SCOUT_USER" "/home/$SCOUT_USER/.local" "$HELPER_DIR"
+install -m 0755 -o "$SCOUT_USER" -g "$SCOUT_USER" "$HERE/scout-browser" "$HELPER_DIR/scout-browser"
+ln -sfn "$HELPER_DIR/scout-browser" /usr/local/bin/scout-browser
 
 say "Virtual screen and live view (systemd)"
 cat > /etc/systemd/system/scout-xvfb.service <<EOF
@@ -146,22 +156,36 @@ if [[ -f "$DESKTOP_SRC/Containerfile" ]]; then
   install -d -m 0755 /usr/local/share/scout-desktop
   install -m 0644 "$DESKTOP_SRC/Containerfile" /usr/local/share/scout-desktop/Containerfile
   install -m 0755 "$DESKTOP_SRC/desktop-entry" /usr/local/share/scout-desktop/desktop-entry
+  install -m 0755 "$DESKTOP_SRC/desk-helper" /usr/local/share/scout-desktop/desk-helper
+  # The label Scout checks (scout/desktop.py image_hash: the sha256 of IMAGE_FILES' names and bytes, in order), so
+  # the image built here is not built again on first use. Scout rebuilds it itself, without sudo, when it differs.
+  HASH="$(cd /usr/local/share/scout-desktop && python3 -c 'import hashlib,sys
+h = hashlib.sha256()
+for n in ("Containerfile", "desktop-entry", "desk-helper"):
+    h.update(n.encode() + b"\0" + open(n, "rb").read() + b"\0")
+print(h.hexdigest())')"
   SCOUT_UID="$(id -u "$SCOUT_USER")"
   for i in $(seq 20); do [[ -d "/run/user/$SCOUT_UID" ]] && break; sleep 0.5; done
   (cd /tmp && sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$SCOUT_UID" \
-     podman build -q -t scout-desktop /usr/local/share/scout-desktop)
+     podman build -q --label "scout.desktop.hash=$HASH" -t scout-desktop /usr/local/share/scout-desktop)
 else
   echo "!! $DESKTOP_SRC/Containerfile not found: copy deploy/desktop next to deploy/browser-vm and rerun."
 fi
 
 say "Smoke test"
-sudo -u "$SCOUT_USER" scout-browser start smoke --port 9399 --browser brave --headless
-sudo -u "$SCOUT_USER" scout-browser stop smoke
-rm -rf "/home/$SCOUT_USER/profiles/smoke"
+smoke_home=$(sudo -u "$SCOUT_USER" mktemp -d)
+trap 'sudo -u "$SCOUT_USER" rm -rf -- "$smoke_home"' EXIT
+sudo -u "$SCOUT_USER" SCOUT_BROWSER_HOME="$smoke_home" scout-browser start smoke --port 9399 --browser brave --headless
+sudo -u "$SCOUT_USER" SCOUT_BROWSER_HOME="$smoke_home" scout-browser stop smoke
 if sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" podman image exists scout-desktop; then
-  (cd /tmp && sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" \
-     scout-browser desktop-start smoke --url about:blank && \
-   sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" scout-browser desktop-stop smoke)
+  (
+    cd /tmp
+    smoke_id=$(sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" \
+      scout-browser desktop-start smoke --url about:blank --require-id |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["container_id"])')
+    sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" \
+      scout-browser desktop-stop smoke --container-id "$smoke_id"
+  )
 fi
 
 say "Done"
