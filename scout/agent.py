@@ -1571,7 +1571,8 @@ class Scout:
     def _logged(self, tool: str, a: dict, result: Any) -> Any:
         """RG3/RG4: at rigor standard/thorough, each search is logged with its purpose and how much it found that
         was new to the task (for the saturation and counter-search rules)."""
-        if self.rigor != "quick":
+        # A failed paper lookup stays in the step log but cannot establish disagreement or saturation.
+        if self.rigor != "quick" and not (isinstance(result, dict) and result.get("incomplete")):
             with self._files_lock:
                 sufficiency.log_search(self.rec.state, tool, a.get("query", ""), str(a.get("purpose") or "main"), result)
         return result

@@ -17,6 +17,7 @@ def search_papers(client: Reader, a: dict, *, existing=find_existing, fallback=P
     wanted = a.get("source", "openalex")
     order = [wanted] if a.get("arxiv_id") else [wanted] + [s for s in fallback if s != wanted]
     tried, papers, used = [], [], wanted
+    failed = False
     for src in order:
         try:
             papers = academic.search_papers(client, a["query"], src, year_from=a.get("year_from"),
@@ -25,6 +26,7 @@ def search_papers(client: Reader, a: dict, *, existing=find_existing, fallback=P
         except routing.RouteUnavailable:
             raise
         except Exception as e:  # noqa: BLE001 - try the next source (R2)
+            failed = True
             tried.append(f"{src}: {type(e).__name__}: {str(e)[:120]}")
             continue
         used = src
@@ -38,10 +40,16 @@ def search_papers(client: Reader, a: dict, *, existing=find_existing, fallback=P
             d["already_in_library"] = True
         out.append(d)
     res: dict[str, Any] = {"source": used, "count": len(out), "results": out}
+    if out:
+        prefix = "Tried before this"
+    elif failed:
+        prefix = "All sources failed or were empty"
+        res["incomplete"] = True
+        res["error"] = "Paper search incomplete. At least one source failed. Try another source or retry later."
+    else:
+        prefix = "No results"
     if tried:
-        res["fallback"] = ("Tried before this: " + "; ".join(tried)) if out else ("All sources failed or were empty: " + "; ".join(tried))
-        if not out:
-            res["error"] = "no results from any source"
+        res["fallback"] = prefix + ": " + "; ".join(tried)
     return res
 
 

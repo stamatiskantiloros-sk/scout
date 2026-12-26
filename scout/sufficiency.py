@@ -41,6 +41,8 @@ def search_keys(tool: str, result: Any) -> list[str]:
                 keys.append(f"site:{d}")
         else:
             ident = r.get("doi") or r.get("arxiv_id") or r.get("arxiv") or (r.get("title") or "").strip().lower()
+            if not ident and tool == "search_papers":
+                ident = r.get("url")
             if ident:
                 keys.append(f"paper:{str(ident).lower()}")
     return keys

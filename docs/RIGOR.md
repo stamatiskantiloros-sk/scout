@@ -109,6 +109,13 @@ Checked in code when the planner calls `finish` at `thorough`:
 4. **Disagreement looked for:** at least one counter-search ran (RG4).
 5. **Unsupported claims fixed:** none left unsupported (today's verification loop).
 
+If a paper search returns no papers and any source failed, Scout records the failed step with
+`incomplete: true` and excludes it from both the counter-search and saturation checks. A fallback
+that returns papers counts normally. A search where each source confirmed zero hits also counts.
+OpenAlex and Crossref must return explicit result lists. Semantic Scholar can omit its list
+when it reports a total of zero. An empty arXiv feed needs a zero total, and PubMed must
+return an ID list. If PubMed supplies IDs, at least one usable summary must follow.
+
 A miss returns the list of unmet rules and what would satisfy each ("finding 3 rests on one source: look for
 another, or label it"). At most two refusals per task, so a question with genuinely little evidence ends with
 an honest report instead of looping.
