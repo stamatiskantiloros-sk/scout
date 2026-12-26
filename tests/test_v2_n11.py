@@ -6,6 +6,7 @@ folder. The tokens and the session value are made up."""
 
 from __future__ import annotations
 
+import gzip
 import http.server
 import json
 import os
@@ -95,6 +96,18 @@ class Site(http.server.BaseHTTPRequestHandler):
         if u.path == "/redirect":
             return self._send(302, b"", "text/plain", {
                 "Location": f"http://other.localhost:{self.server.server_port}/target"})
+        if u.path == "/xhr":
+            return self._send(200, b"""<title>Catalogue</title><script>
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', '/api/search?sort=cited');
+                xhr.onload = () => document.title = JSON.parse(xhr.responseText).results[0].title;
+                xhr.send();
+                </script>""", "text/html", {"Set-Cookie": f"sid={SESSION}; Path=/; HttpOnly"})
+        if u.path == "/ranked":
+            page = listing("/api/search?q=hydrogen&page=1&sort=cited&size=5").replace(b"by relevance", b"by citations")
+            links = "".join(f'<a href="/detail/{n}">Supplementary material for study {n} including data and tables</a>'
+                            for n in range(120))
+            return self._send(200, page.replace(b"</main>", links.encode() + b"</main>"), "text/html")
         if u.path == "/list":
             if host == "session.localhost":
                 return self._send(200, listing(f"/api/search?q=hydrogen&page=1&sort=relevance&size=5&access_token={TOKEN}",
@@ -108,6 +121,21 @@ class Site(http.server.BaseHTTPRequestHandler):
             if host == "session.localhost" and f"sid={SESSION}" not in cookie:
                 return self._send(401, b'{"error": "sign in"}', "application/json")
             body = answer(q.get("q", ""), int(q.get("page", 1)), q.get("sort", "relevance"), int(q.get("size", 5)))
+            if host in ("chunked.localhost", "unknown.localhost"):
+                data = json.dumps(body).encode()
+                if host == "chunked.localhost":
+                    self.protocol_version = "HTTP/1.1"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if host == "chunked.localhost":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    data = b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data)
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if host == "gzip.localhost":
+                return self._send(200, gzip.compress(json.dumps(body).encode()), "application/json",
+                                  {"Content-Encoding": "gzip"})
             return self._send(200, json.dumps(body).encode(), "application/json; charset=utf-8")
         return self._send(404, b"not found", "text/html")
 
@@ -196,7 +224,8 @@ def run_task(port: int, steps: list, extractor, *, routes=("direct",), rigor: st
     rec = TaskRecord.create(objective, tor=False)
     rec.routes = list(routes)
     rec.state["rigor"] = rigor
-    script = [[call(name, **args)] for name, args in steps] + [[call("finish", report="[done] listed")]]
+    script = [step if callable(step) else [call(step[0], **step[1])] for step in steps]
+    script.append([call("finish", report="[done] listed")])
     llm = Roles(script, extractor)
     out = scout.agent.Scout(rec, llm=llm, client_factory=lambda r: net.http_client(r), browser_profile="n11-test",
                             approvals=ApprovalPolicy("auto"),
@@ -769,6 +798,254 @@ def test_the_eval_task_and_its_check():
 
 # -- with the local browser: the whole path ---------------------------------------------------------------------------
 
+def test_popup_observers_bound_sessions_and_ignore_late_reads_and_attachment():
+    import asyncio
+    from scout.browser import api_capture
+    from scout.browser.agent_tools import BrowserRunner
+
+    runner = BrowserRunner("n11-test")
+
+    async def exercise():
+        pool = runner._api_observers
+        reading, release = asyncio.Event(), asyncio.Event()
+        attaching, resume = asyncio.Event(), asyncio.Event()
+        live, peaks = set(), []
+        body = json.dumps(answer())
+
+        class Page:
+            url = "https://example.org/list"
+            closed = False
+            pause = False
+
+            def __init__(self):
+                self.context = self
+                self.events = {}
+                self.network = {}
+
+            def is_closed(self):
+                return self.closed
+
+            def on(self, name, fn):
+                self.events[name] = fn
+
+            async def new_cdp_session(self, page):
+                if self.pause:
+                    attaching.set()
+                    await resume.wait()
+                live.add(self)
+                peaks.append(len(live))
+                return SimpleNamespace(on=self.network.__setitem__, send=self.send, detach=self.detach)
+
+            async def detach(self):
+                await asyncio.sleep(0)
+                live.remove(self)
+
+            async def send(self, name, params):
+                if name == "Network.getResponseBody":
+                    reading.set()
+                    await release.wait()
+                    return {"body": body, "base64Encoded": False}
+
+            def emit(self, name, **event):
+                self.network["Network." + name]({"requestId": "1", **event})
+
+        first = Page()
+        runner._own.add(id(first))
+        runner._watch(first)
+        await pool.observe(runner, first)
+        target = "https://example.org/search"
+        first.emit("requestWillBeSent", type="Fetch", wallTime=1, timestamp=1, request={"url": target, "method": "GET"})
+        first.emit("requestWillBeSentExtraInfo", headers={})
+        first.emit("responseReceived", hasExtraInfo=True, response={
+            "status": 200, "url": target, "headers": {"content-type": "application/json"}})
+        first.emit("dataReceived", dataLength=len(body))
+        first.emit("loadingFinished")
+        await reading.wait()
+
+        popups = [Page() for _ in range(api_capture.MAX_OBSERVERS + 3)]
+        for page in popups:
+            first.events["popup"](page)
+        await asyncio.gather(*pool.tasks)
+        assert max(peaks) == api_capture.MAX_OBSERVERS
+        assert live == set(popups[-api_capture.MAX_OBSERVERS:])
+        release.set()
+        await asyncio.gather(*runner._api_pending)
+        assert not runner.api_capture.calls(id(first))
+
+        last = popups[-1]
+        last.closed = True
+        last.events["close"]()
+        await asyncio.gather(*pool.tasks)
+        assert last not in live
+        delayed = Page()
+        delayed.pause = True
+        first.events["popup"](delayed)
+        await attaching.wait()
+        stop = asyncio.create_task(runner._stop_capture())
+        await asyncio.sleep(0)
+        resume.set()
+        await stop
+        first.events["popup"](Page())
+        first.emit("requestWillBeSent", type="Fetch", wallTime=1, timestamp=1, request={"url": target, "method": "GET"})
+        assert not live and not pool.tasks and not delayed.network and not runner._api_documents
+
+    try:
+        runner.run(exercise(), timeout=5)
+    finally:
+        runner.close()
+
+
+def test_popup_pool_keeps_current_tab_and_retries_failed_detach_on_shutdown():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from scout.browser.api_capture import Observers
+
+    async def exercise():
+        pool = Observers()
+        current, background, popup = Mock(), Mock(), Mock()
+        for page in (current, background, popup):
+            page.is_closed.return_value = False
+        runner = SimpleNamespace(page=current, _is_own=lambda p: True)
+        main, other = AsyncMock(), AsyncMock()
+        pool.sessions.update({current: main, background: other})
+        other.detach.side_effect = [RuntimeError("busy"), None]
+        await pool.observe(runner, popup)
+        main.detach.assert_not_awaited()
+        other.detach.assert_awaited_once()
+        assert pool.sessions == {current: main, background: other}
+        await pool.close()
+        assert other.detach.await_count == 2 and not pool.sessions
+
+    asyncio.run(exercise())
+
+
+def test_hint_waits_for_a_successful_get_listing():
+    calls = [captured(method="POST"), captured(data={"status": "ok"}), replace(captured(), status=503),
+             captured(query="", data={"checks": [{"up": True}]}),
+             captured(data={"checks": [{"up": True}]})]
+    browser = Runner(calls, "", calls[0].page_url)
+    agent = SimpleNamespace(_browser=browser, api=session(browser, None), _tool_names=lambda: {"browser_open"})
+    agent.api.blocked["blocked.localhost"] = {"reason": "forbidden"}
+    calls.append(captured(host="blocked.localhost"))
+    assert scout.agent.Scout._api_hint(agent, {}) == {}
+    calls.append(captured())
+    hint = scout.agent.Scout._api_hint(agent, {})["api"]
+    assert "api_query" in hint and "1 JSON API" in hint and "POST" not in hint
+    assert scout.agent.Scout._api_hint(agent, {}) == {}
+
+
+@pytest.mark.parametrize("compressed", [(), ("relevance",), ("cited",), ("relevance", "cited")])
+def test_latest_request_wins_when_previous_sort_finishes_last(site, monkeypatch, compressed):
+    from scout.browser.agent_tools import BrowserRunner
+
+    release = threading.Event()
+    original = Site.do_GET
+
+    def serve(self):
+        if self.path == "/sort":
+            return self._send(200, b"""<main></main><script>
+                const read = sort => fetch('/api/search?q=hydrogen&page=1&size=5&sort=' + sort).then(r => r.json());
+                read('relevance');
+                read('cited').then(data => {
+                    document.querySelector('main').textContent = data.results.map(i => i.title).join(' ');
+                    fetch('/release');
+                });
+                </script>""", "text/html")
+        if self.path == "/release":
+            release.set()
+            return self._send(200, b"ok", "text/plain")
+        if self.path.startswith("/api/search?"):
+            sort = parse_qs(urlsplit(self.path).query)["sort"][0]
+            data = answer()
+            if sort == "relevance":
+                assert release.wait(5)
+            else:
+                data["results"].reverse()
+            body = json.dumps(data).encode()
+            if sort in compressed:
+                return self._send(200, gzip.compress(body), "application/json", {"Content-Encoding": "gzip"})
+            return self._send(200, body, "application/json")
+        return original(self)
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/sort")}, approve=lambda a: False)
+        calls, view = runner.api_snapshot()
+        old, new = calls
+        assert old.sample["results"] == new.sample["results"][::-1]
+        assert view.text.startswith(new.sample["results"][0]["title"])
+        p = ar.read_proposal(proposal(site))
+        assert ar.check(p, calls).param("sort").value == "cited"
+        previous = ar.check(p, [old])
+        assert previous.param("sort").value == "relevance"
+        assert session(runner, None)._page_values(previous).param("sort").value == "cited"
+    finally:
+        release.set()
+        runner.close()
+
+
+def test_sorted_gzip_listing_hints_reach_planner_before_clipping(site):
+    from test_phase1 import call
+    seen = []
+
+    def next_turn(messages):
+        seen.append(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("api_query")] if "api_query" in seen[-1] else [call("finish", report="missing hint")]
+
+    rec, llm = run_task(site, [("browser_open", {"url": url(site, "/ranked", "gzip.localhost")}), next_turn],
+                        lambda m: json.dumps(proposal(site, "gzip.localhost")))
+    assert seen and "[cut:" in seen[0] and "api_query" in seen[0] and "api_query" in llm.tools[1]
+    [out] = results(rec)
+    assert out["parameters"]["sort"] == "cited"
+    assert [int(i["cited_by"]) for i in out["results"]] == [i["cites"] for i in answer(sort="cited")["results"]]
+    assert sum(e["path"] == "/api/search" and not e["scout"] for e in Site.log) == 1
+    assert CSRF not in str(llm.asked)
+    no_secret_in(rec.dir)
+
+
+@pytest.mark.parametrize("host", ["chunked.localhost", "unknown.localhost"])
+def test_xhr_without_length_captures_once_and_keeps_only_cookie_presence(site, host):
+    from scout.browser.agent_tools import BrowserRunner
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/xhr", host)}, approve=lambda a: False)
+        calls, view = runner.api_snapshot()
+        assert view.title == answer(sort="cited")["results"][0]["title"]
+        [item] = calls
+        assert item.had_credentials and item.query == {"sort": "cited"}
+        assert SESSION not in repr(item) and CSRF not in repr(item)
+        assert sum(e["path"] == "/api/search" for e in Site.log) == 1
+    finally:
+        runner.close()
+
+
+def test_gzip_over_decoded_limit_never_requests_the_body(site, monkeypatch):
+    from playwright.async_api import CDPSession
+    from scout.browser.agent_tools import BrowserRunner
+    data = json.dumps(answer(sort="cited")).encode()
+    assert len(gzip.compress(data)) < 512 < len(data)
+    monkeypatch.setattr(ar, "MAX_RESPONSE_BYTES", 512)
+    reads = []
+    send = CDPSession.send
+
+    async def track(self, method, *args, **kwargs):
+        if method == "Network.getResponseBody":
+            reads.append(method)
+        return await send(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(CDPSession, "send", track)
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/xhr", "gzip.localhost")}, approve=lambda a: False)
+        calls, view = runner.api_snapshot()
+        assert view.title == answer(sort="cited")["results"][0]["title"]
+        assert runner.api_capture.skipped(id(runner.page)) == {"a larger answer than MAX_RESPONSE_BYTES": 1}
+        assert not calls and not reads
+    finally:
+        runner.close()
+
+
 def test_a_page_s_api_is_captured_learnt_verified_and_replayed_on_the_task_s_routes(site):
     rec, llm = run_task(site, [("browser_open", {"url": url(site, "/list")}),
                                ("api_query", {"parameters": {"sort": "cited", "size": 5}})],
@@ -1108,6 +1385,8 @@ def test_api_secret_checks_cover_decoded_samples_templates_prompts_and_evidence(
         ar.Recipe.from_template({**template, "method": "POST"})
     runner = catalogue()
     runner.view.url += "?access_token=" + TOKEN
+    # The leading title is scrubbed on replay. Its DOI still verifies the first result.
+    runner.view.text = ITEMS[0]["ids"]["doi"] + " " + runner.view.text
     ex, evidence = Extractor(proposal(1)), []
     s = session(runner, ex, evidence=lambda *args: evidence.append(args))
     def reply(req):
@@ -1326,3 +1605,301 @@ def test_page_read_failure_preserves_rate_limit():
     recipe = ar.check(ar.read_proposal(proposal(1)), [captured(1)])
     reply = ar.page_fetch(SimpleNamespace(page_fetch=lambda *args: got))(recipe, ar.values_for(recipe, {}))
     assert reply.status == 429 and reply.retry_after == "87" and ar.judge(reply)[0] == "rate-limited"
+
+
+@pytest.mark.parametrize("widget", ["button", "radio"])
+def test_delayed_listing_replaces_sort_control_and_keeps_encoded_order(site, monkeypatch, widget):
+    from test_phase1 import call
+    original = Site.do_GET
+    requests, seen = [], []
+
+    def serve(self):
+        if self.path == "/dynamic":
+            control = ('<button>Times cited</button>' if widget == "button" else
+                       '<div style="display: flex; align-items: baseline;"><input type="radio" name="option" '
+                       'value="CITED+desc"><label for="CITED+desc">Times cited<sup></sup></label></div>')
+            return self._send(200, b"""<main>Loading...</main><section></section><script>
+                const main = document.querySelector('main');
+                const links = '<a href="/detail">Citations</a>'.repeat(12) +
+                              '<a href="/detail">Supplementary study material</a>'.repeat(180);
+                async function render(sorted) {
+                    const order = sorted ? '&sortBy=CITED%2Bdesc' : '';
+                    const r = await fetch('/api/search?q=hydrogen&page=1&size=5' + order);
+                    const d = await r.json();
+                    await new Promise(resolve => setTimeout(resolve, 650));
+                    if (sorted) history.replaceState(null, '', '?sortBy=CITED%2Bdesc');
+                    main.innerHTML = d.results.map(x => x.title + ' (' + x.cites + ')').join('<br>');
+                    document.querySelector('section').innerHTML = links + 'WIDGET';
+                    const control = document.querySelector('button,input');
+                    control.checked = sorted;
+                    control.onclick = () => {
+                        main.insertAdjacentHTML('afterbegin', 'New order selected ');
+                        setTimeout(() => render(true), 800);
+                    };
+                }
+                fetch('/years').then(() => setTimeout(() => render(false), 800));
+                </script>""".replace(b"WIDGET", control.encode()), "text/html")
+        if self.path == "/years":
+            return self._send(200, b'{"buckets":[{"year":"2020","count":400}]}', "application/json")
+        if self.path.startswith("/api/search?"):
+            requests.append(self.path)
+            q = parse_qs(urlsplit(self.path).query)
+            sort = "cited" if q.get("sortBy") == ["CITED+desc"] else "relevance"
+            data = answer(page=int(q["page"][0]), sort=sort)
+            return self._send(200, json.dumps(data).encode(), "application/json")
+        return original(self)
+
+    def choose(messages):
+        text = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+        seen.append(text)
+        kind = "button" if widget == "button" else "input:radio"
+        match = re.search(r'(e\d+) ' + kind + r' .{0,6}Times cited', text)
+        return [call("browser_click", element_id=match[1])] if match else [call("finish", report="missing control")]
+
+    def read(messages):
+        seen.append(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("api_query")]
+
+    def finish(messages):
+        out = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("finish", report="[done] " + ", ".join(
+            f"{i['title']} ({i['cited_by']})" for i in out["results"][:5]))]
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    p = proposal(site)
+    p["params"][2] = {"name": "sortBy", "kind": "sort"}
+    rec, llm = run_task(site, [("browser_open", {"url": url(site, "/dynamic")}), choose, read, finish],
+                        lambda m: json.dumps(p))
+    assert len(seen) == 2 and all("[cut:" in t and "api_query without parameters" in t for t in seen)
+    assert rec.status == "done" and len(rec.steps) <= 6
+    assert not any(step.tool == "save_to_library" for step in rec.steps)
+    assert ", ".join(f"{i['title']} ({i['cites']})" for i in answer(sort="cited")["results"]) in rec.report
+    if widget == "radio":
+        assert "unchecked" in seen[0] and "checked" in seen[1] and "unchecked" not in seen[1]
+        assert "CITED+desc" not in seen[0] and seen[0].index("Times cited") < seen[0].index("Citations")
+    assert "/years" not in seen[0] and "/api/search" in seen[0]
+    assert ITEMS[0]["title"] in seen[0] and "sortBy=CITED%2Bdesc" in seen[1]
+    assert answer(sort="cited")["results"][0]["title"] in seen[1]
+    [out] = results(rec)
+    assert out["parameters"]["sortBy"] == "CITED+desc"
+    assert [i["title"] for i in out["results"]] == [i["title"] for i in answer(sort="cited")["results"]]
+    assert len(requests) == 4 and all("sortBy=CITED%2Bdesc" in r for r in requests[1:])
+    assert CSRF not in str(llm.asked)
+    no_secret_in(rec.dir)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_same_items_in_wrong_order_are_refused_without_another_request(reuse):
+    runner = catalogue()
+    if reuse:
+        with mock_client(json_reply) as c:
+            assert session(runner, Extractor(proposal(1))).query(c, {})["results"]
+    sent = []
+
+    def reversed_reply(request):
+        sent.append(request)
+        data = answer()
+        data["results"].reverse()
+        return httpx.Response(200, json=data)
+
+    with mock_client(reversed_reply) as c:
+        out = session(runner, Extractor(proposal(1))).query(c, {})
+    assert out["reason"] == "mismatch" and "visible order" in out["error"]
+    assert len(sent) == 1 and not ar.load()
+
+
+def test_resumed_recipe_relearns_new_sort_field_before_replay():
+    runner = catalogue()
+    s = session(runner, Extractor(proposal(1)))
+    with mock_client(json_reply) as c:
+        assert s.query(c, {})["results"]
+    runner.calls.append(captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited")))
+    runner.view.text = visible(sort="cited")
+    p = proposal(1)
+    p["params"][2] = {"name": "rank", "kind": "sort"}
+    resumed = ar.Session(s.rec, Extractor(p), browser=lambda: runner, notify=lambda m: None,
+                         deny=lambda *a, **kw: None, sleep=lambda _: None)
+    sent = []
+
+    def reply(request):
+        sent.append(str(request.url))
+        return httpx.Response(200, json=answer(sort="cited", page=int(request.url.params["page"])))
+
+    with mock_client(reply) as c:
+        out = resumed.query(c, {})
+        again = resumed.query(c, {})
+    assert out["lookup"] == "learned" and again["lookup"] == "reused"
+    assert again["parameters"]["rank"] == "POPULAR+down"
+    assert len(sent) == 3 and all("rank=POPULAR%2Bdown" in u for u in sent)
+
+
+def test_latest_listing_cannot_fall_back_to_an_old_sort_parameter():
+    old = captured(1)
+    current = captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited"))
+    with pytest.raises(ar.Refused, match="did not send it"):
+        ar.check(ar.read_proposal(proposal(1)), [old, current])
+
+
+def test_ranked_report_prompt_preserves_rigor_and_explicit_filing():
+    prompt = " ".join(scout.agent.SYSTEM.split())
+    assert "report-only ranked listing, do not call save_to_library" in prompt
+    assert "required rigor checks are met, finish promptly" in prompt
+    assert "honor explicit filing requests" in prompt
+
+
+def test_stored_listing_restores_private_filter_and_encoded_sort_from_one_call():
+    p = proposal(1)
+    p["params"].append({"name": "expand", "kind": "filter"})
+    old = captured(1, query="q=hydrogen&page=1&size=5&sort=relevance&expand=FALSE")
+    recipe = ar.check(ar.read_proposal(p), [old])
+    ar.keep(recipe)
+    assert ar.Recipe.from_template(recipe.template()).param("filter").value is None
+    latest = captured(1, query="q=fuel&page=1&size=5&sort=POPULAR%2Bdown&expand=TRUE", data=answer(sort="cited"))
+    runner = Runner([old, latest], visible(sort="cited"), old.page_url)
+    sent = []
+
+    def reply(request):
+        sent.append(dict(request.url.params))
+        return httpx.Response(200, json=answer(sort="cited"))
+
+    with mock_client(reply) as c:
+        out = session(runner, Extractor(None)).query(c, {})
+    assert out["lookup"] == "reused" and sent == [latest.query]
+    assert out["parameters"]["expand"] == "TRUE" and out["parameters"]["sort"] == "POPULAR+down"
+
+
+def test_visible_ranking_requires_leaders_and_allows_duplicate_mentions():
+    rows = answer(size=10)["results"]
+    ranked = ar.Answer(rows)
+    with pytest.raises(ar.Refused, match="leading"):
+        ar.check_visible(ar.Answer(rows[:5]), visible(size=3))
+    titles = [r["title"] for r in rows]
+    lines = titles[:2] + ["See also " + titles[0]] + titles[2:]
+    ar.check_visible(ranked, "\n".join(lines))
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ranked, "\n".join([*titles[:2], "1. " + titles[1], "2. " + titles[0], *titles[2:]]))
+    pair = ar.Answer(rows[:2])
+    header = "\n".join(titles[:2])
+    ar.check_visible(pair, f"{header}\n1. {titles[0]}\n2. {titles[1]}")
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(pair, f"{header}\n1. {titles[1]}\n2. {titles[0]}")
+    spotlight = "Spotlight " + rows[0]["title"] + " "
+    ar.check_visible(ranked, spotlight + visible(size=10))
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ranked, spotlight + " ".join(r["title"] for r in [rows[1], rows[0], *rows[2:]]))
+    with pytest.raises(ar.Refused, match="leading"):
+        ar.check_visible(ranked, visible(page=2, size=5))
+    ar.check_visible(ranked, "Spotlight " + rows[3]["title"] + " " + visible(size=10))
+    ids = [{"title": "Shared study title", "doi": row["ids"]["doi"]} for row in rows]
+    listing = " ".join(i["title"] + " " + i["doi"] for i in ids)
+    ar.check_visible(ar.Answer(ids), listing)
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ar.Answer(ids[::-1]), listing)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_prefetched_page_is_not_replayed_as_the_visible_listing(reuse):
+    runner = catalogue()
+    if reuse:
+        ar.keep(ar.check(ar.read_proposal(proposal(1)), runner.calls))
+    runner.calls.append(captured(1, query="q=hydrogen&page=2&sort=relevance&size=5", data=answer(page=2)))
+    sent = []
+
+    def reply(request):
+        sent.append(request.url.params["page"])
+        return json_reply(request)
+
+    with mock_client(reply) as c:
+        out = session(runner, Extractor(proposal(1))).query(c, {})
+        assert out["parameters"]["page"] == 1
+        assert sent == (["1"] if reuse else ["1", "2"])  # learning also verifies a variation
+        runner.calls.pop(0)
+        with pytest.raises(ar.Refused, match="no captured listing matches"):
+            ar.check_call(ar.read_proposal(proposal(1)), runner.calls, visible())
+        sent.clear()
+        mismatch = session(runner, Extractor(None)).query(c, {})
+        runner.calls = [replace(runner.calls[0], path="/recommendations",
+                                url=runner.calls[0].url.replace("/api/search", "/recommendations"))]
+        unrelated = session(runner, Extractor(None)).query(c, {})
+        assert unrelated["reason"] == "no-recipe" and not sent
+    assert mismatch["reason"] == "no-recipe" and not sent
+    assert [r.id for r in ar.load()] == [out["recipe"]]
+
+
+def test_unsettled_sort_withholds_stale_api_hint_and_preserves_gate(site, monkeypatch):
+    from test_phase1 import call
+    original = Site.do_GET
+    seen = []
+
+    def serve(self):
+        if self.path == "/unchanged":
+            body = listing("/api/search?q=hydrogen&page=1&sort=relevance&size=5")
+            return self._send(200, body + b"""
+                <div><input type="radio" name="delete" value="private"><label for="private">Newest</label></div>
+                <div><input type="radio" name="option" value="opaque"><label for="opaque">Oldest</label></div>
+                <div><input type="radio" name="ambiguous"><label>Most cited</label><label>Newest</label></div>
+                <div><input type="radio" name="unrelated"><label for="other">Times cited</label></div>
+                <input type="text" id="other">
+                <script>document.querySelector('[name=option]').onclick = () =>
+                    history.replaceState(null, '', '?sort=waiting');</script>
+                """, "text/html")
+        return original(self)
+
+    def click(messages):
+        out = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        seen.append(out)
+        controls = out["sort_controls"] if len(seen) == 1 else seen[0]["sort_controls"]
+        label = "Newest" if len(seen) == 1 else "Oldest"
+        return [call("browser_click", element_id=next(c.split()[0] for c in controls if label in c))]
+
+    def finish(messages):
+        seen.append(json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool")))
+        return [call("finish", report="[done] checked")]
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    monkeypatch.setattr(ar, "SETTLE_SECONDS", 1.0)
+    def query(messages):
+        seen.append(json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool")))
+        return [call("api_query", goal="Read the sorted list")]
+
+    run_task(site, [("browser_open", {"url": url(site, "/unchanged")}), click, click, query, finish], lambda m: "")
+    opened, refused, unchanged, blocked = seen
+    assert "sort is still loading" in blocked["error"]
+    assert "api" in opened and len(opened["sort_controls"]) == 2
+    assert "private" not in str(opened) and "opaque" not in str(opened)
+    assert "click_submit" in refused["error"]
+    assert "sort_pending" in unchanged and "api" not in unchanged
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_visible_listing_moves_endpoint_and_is_verified_again(stale):
+    runner = catalogue()
+    ar.keep(ar.check(ar.read_proposal(proposal(1)), runner.calls))
+    call = runner.calls[0]
+    runner.calls = [replace(call, path="/new", url=call.url.replace("/api/search", "/new"))]
+    if stale:
+        runner.calls.insert(0, captured(1, data=answer(page=2)))
+    moved = proposal(1, endpoint="http://open.localhost:1/new")
+    sent = []
+
+    def reply(request):
+        sent.append(request.url.path)
+        return json_reply(request)
+
+    with mock_client(reply) as client:
+        out = session(runner, Extractor(moved)).query(client, {})
+    assert out["lookup"] == "learned" and sent == ["/new", "/new"]
+    assert [r.id for r in ar.load()] == [out["recipe"]]
+
+
+def test_unverified_widget_cannot_evict_saved_recipe():
+    runner = catalogue()
+    recipe = ar.check(ar.read_proposal(proposal(1)), runner.calls)
+    ar.keep(recipe)
+    runner.view.text += " Open Access"
+    call = captured(1, data=[{"label": "Open Access"}])
+    runner.calls = [replace(call, path="/widget", url=call.url.replace("/api/search", "/widget"))]
+    with mock_client(json_reply) as client:
+        out = session(runner, Extractor(None)).query(client, {})
+    assert "error" in out
+    assert [r.id for r in ar.load()] == [recipe.id]
