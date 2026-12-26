@@ -55,9 +55,11 @@ can request between 5 and 600 seconds. A claim never confers approval to access 
 
 ## Capacity and recovery
 
-- The parent schedules at most six parts per split, counting both planned and recruited
-  parts. Planned work runs first. Duplicate requests, a full queue or insufficient time
-  can prevent recruitment. Workers cannot start a second team themselves.
+- The [six worker attempts](V21-BUDGETS.md#team-worker-budget) belong to the parent
+  task. Splitting the work again does not refill them. Planned assignments, accepted
+  recruits and retries draw from the same allowance. Planned work runs first.
+  Duplicate requests, a full queue or insufficient time can prevent recruitment.
+  Workers cannot start a second team themselves.
 - Workers can pick up open gaps even when all six places are spoken for. The worker
   uses its existing step and time allowance. Unresolved questions stay visible for follow-up.
 - The scheduler reevaluates engine capacity, with at most four active workers.
@@ -67,8 +69,9 @@ can request between 5 and 600 seconds. A claim never confers approval to access 
   slot before continuing. A wait can end early to avoid a deadlock or respond to a stop.
 - Every coordination call consumes a step. Ordinary child attempts have 15 steps.
   Reserve enough to report findings. See [action budgets and deferred work](V21-BUDGETS.md).
-- On resume, Scout releases stale claims, marks interrupted workers stale and marks queued
-  work that never started as unserved. It does not reconnect to workers from a dead process.
+- On resume, Scout keeps the spent attempts and releases stale claims. It marks
+  interrupted workers stale and queued work that never started as unserved.
+  It does not reconnect to workers from a dead process.
   Check the parent and individual task records before repeating work.
 
 ## Reading the board
@@ -87,6 +90,18 @@ team coordinate inside the parent process. There is no cross-process message ser
 parent record. `fanout`, `revision` and `active_run_id` identify its scheduling context.
 `parts` links assignments to worker task IDs. `findings`, `gaps`, `claims` and
 `recruits` describe work. `revisions` retains recent changes.
+
+Read `board.capacity.attempts_remaining` in the JSON output for the task balance,
+including before the first split. `max_task_attempts` is the limit and
+`attempts_used` counts reservations, including retries. `recruits_remaining`
+also accounts for space in the current group. A worker needs enough time left
+to recruit even if there is space.
+
+Scout saves the total in `state.team_board.attempts_used` independently of
+the bounded history. For older boards it uses the next assignment number and
+surviving retry records. Earlier builds could save a retry before updating the
+board. When an interruption or missing history leaves that uncertain, Scout
+counts a possible retry as spent. Invalid counters can leave the parent working alone.
 
 The stored board is limited to 32 KiB of compact UTF-8 JSON. It keeps up to 24 parts,
 40 findings, 30 gaps, 24 recruitment entries and 80 revisions. Older history and display

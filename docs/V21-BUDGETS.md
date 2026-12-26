@@ -1,17 +1,44 @@
 # Action budgets and unfinished research
 
 Scout checks the step and time budgets before each tool call in both standard and [team mode](V21.md).
-The default budgets are unchanged. A model can propose more work in one response than Scout is allowed to perform.
+A model can propose more work in one response than Scout is allowed to perform.
 
 For example, if the planner requests five saves with two steps left, Scout can try the first two.
 The other three get a `NOT RUN` reply each. If they contain usable identifiers, Scout keeps them as
 **unfiled candidates**. They contribute nothing to verified results, campaign progress or library counts.
 
+## Team worker budget
+
+With `--team`, the parent can spend **six worker attempts over the entire task**.
+The parent reserves one attempt for each assignment it accepts, including a request
+from a worker to recruit a colleague. A retry needs another attempt. Scout saves the
+reservation before work starts and keeps it if the worker fails or the run stops.
+This keeps a restart from spending the same allowance twice.
+
+Suppose a parent assigns four questions and has two attempts left.
+
+| What happens next | Attempts left | What the parent can do |
+| --- | ---: | --- |
+| The parent assigns two more questions | 0 | Investigate directly and finish |
+| One of the first four workers needs a retry | 1 | Allow one recruit or retry, or continue directly |
+| A worker waits for a source or picks up an open question | 2 | Keep both attempts for later work |
+
+Each row starts from the same four assignments. A new split requires at least two
+independent questions. If the parent asks for five with two attempts left, Scout
+takes the first two valid questions in order and reports which ones it declined.
+With only one attempt left, Scout stops offering new splits. Active workers keep
+their own remaining steps. A refused assignment costs no worker attempt. The tool
+call requesting it still counts against the caller's step limit.
+
+The allowance carries across resumes, job restarts and campaign sessions. It limits
+delegated work. A task's elapsed time and token use still depend on the research,
+model speed and retries. Standard mode keeps its existing splitting behavior.
+
 ## What a limit means
 
 - A parent pays one step for `research_subtasks`. Each child has its own step limit and runs within the
   time the parent can spare. The parent reserves time to summarize. An eligible failed child can retry
-  once under the existing retry rules. Each attempt has a separate record.
+  once if the applicable budget permits. Each started attempt has a separate record.
 - Each recorded approval uses a step. An action needing an internal approval must have room for both
   that decision and the enclosing step. If an action uses the last available step and needs a person,
   Scout preserves the handoff without charging an extra step.

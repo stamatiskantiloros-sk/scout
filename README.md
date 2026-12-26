@@ -25,7 +25,7 @@ You choose the model endpoint, browser location, permitted network routes and ap
 | --- | --- |
 | Check a fact or collect sources | `run` with `--rigor quick` or `standard` |
 | Research a question from independent sources | `--rigor thorough` and the [research rules](docs/RIGOR.md) |
-| Coordinate workers on a shared board | `run --team` and the [V2.1 operating guide](docs/V21.md). Live tests are pending. |
+| Coordinate workers on a shared board | `run --team` allows up to [six worker attempts across the task](docs/V21-BUDGETS.md#team-worker-budget), including recruits and retries. |
 | Account for every requested document | `--targets` with a [citation list](docs/AGENT_INTEGRATION.md#track-a-list-of-documents) |
 | Continue after a time or step limit | `complete TASK_ID --create-only` to prepare the remaining work |
 | Use a site that requires human attention | `show TASK_ID`, then follow the handoff instructions |

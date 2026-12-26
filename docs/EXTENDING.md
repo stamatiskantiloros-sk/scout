@@ -55,6 +55,12 @@ handler and [operator reference](V21-TEAMS.md) together. The parent owns concurr
 stop signals, record writes and worker budgets. Never grant a new research tool permission
 to start workers, change routes or approve an action.
 
+The per-task limit lives in `scout.team.MAX_TASK_ATTEMPTS`. Every path that adds
+a worker must reserve a [team attempt](V21-BUDGETS.md#team-worker-budget)
+before starting it. Keep the task total independent of the number of active workers
+and of how much history fits on the board. Exercise multiple splits in one model turn,
+concurrent recruitment, a failed worker's retry and a reload between rounds.
+
 Keep board data bounded and safe to show to another worker. Store any new record field
 with a default. Check actual dispatch from a resumed child and a recruited child, then
 exercise one-slot scheduling, stop during a wait and an interrupted save. Run

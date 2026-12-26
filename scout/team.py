@@ -51,6 +51,7 @@ TERMINAL_STATUSES = frozenset({"done", "partial", "failed", "stalled", "stopped"
 
 # Cardinality limits
 MAX_PARTS = subtasks.MAX_PARTS                  # 6 total parts per fan-out (planned + recruited)
+MAX_TASK_ATTEMPTS = 6                           # planned parts, recruits and retries across all team fan-outs
 MAX_CONCURRENCY = engines.SUB_PARALLEL_MAX      # 4 hard concurrency bound
 MAX_BOARD_PARTS = 24                            # total part records kept across fan-outs in one task
 MAX_FINDINGS = 40                               # max findings retained on the board
@@ -584,10 +585,74 @@ def is_team_mode(state: Any) -> bool:
     return isinstance(state, dict) and state.get(MODE_KEY) is True
 
 
+def _attempts_used(board: Any) -> int:
+    """Recover the reservation count before stale cleanup or history trimming. Fail closed on bad counters."""
+    if not isinstance(board, dict):
+        return MAX_TASK_ATTEMPTS
+    used = _safe_int(board.get("attempts_used", 0), MAX_TASK_ATTEMPTS, low=0)
+    # Part IDs increase across splits, even when old assignments have fallen off the board.
+    assigned = _safe_int(board.get("next_part"), MAX_TASK_ATTEMPTS + 1, low=1) - 1
+    fanout = _safe_int(board.get("fanout", 0), MAX_TASK_ATTEMPTS, low=0)
+    parts = board.get("parts", {})
+    revisions = board.get("revisions", [])
+    if (max(assigned, used) >= MAX_TASK_ATTEMPTS or assigned < subtasks.MIN_PARTS * fanout
+            or not isinstance(parts, dict) or not isinstance(revisions, list)
+            or _safe_int(board.get("revision", 0), -1, low=0) < 0):
+        return MAX_TASK_ATTEMPTS
+    ids = {f"p{i}" for i in range(1, assigned + 1)}
+    retries = set()
+    for pid, row in parts.items():
+        if pid not in ids or not isinstance(row, dict):
+            return MAX_TASK_ATTEMPTS
+        if "attempts_used" not in board:
+            # The old scheduler saved a retry's child before updating the board.
+            # A linked, interrupted first attempt may already have a second record.
+            uncertain = row.get("task_id") and row.get("status") in (
+                "running", "retiring", "stale", "stalled", "stopped", "failed")
+            if uncertain or row.get("detail") == "attempt 2":
+                retries.add(pid)
+    # Older boards linked only the latest worker record. Count a second attempt once,
+    # even if both the detail and the revision survived, or only its revision did.
+    seen = set()
+    for entry in revisions:
+        if not isinstance(entry, dict):
+            return MAX_TASK_ATTEMPTS
+        op = entry.get("op")
+        if op not in ("attempt", "retry"):
+            continue
+        pid = entry.get("part_id")
+        if not isinstance(pid, str) or pid not in ids or not isinstance(entry.get("summary"), str):
+            return MAX_TASK_ATTEMPTS
+        if op == "retry" or pid in seen or entry["summary"].startswith("attempt 2"):
+            retries.add(pid)
+        seen.add(pid)
+    if "attempts_used" not in board and board.get("revisions_dropped"):
+        # A missing attempt event may conceal a retry in the discarded prefix.
+        retries.update(ids - seen)
+    return min(MAX_TASK_ATTEMPTS, max(used, assigned + len(retries)))
+
+
+def attempts_remaining(state: dict[str, Any]) -> int:
+    return MAX_TASK_ATTEMPTS - (_attempts_used(state[BOARD_KEY]) if BOARD_KEY in state else 0)
+
+
+def capacity(state: dict[str, Any], parts_used: int = 0) -> dict[str, int]:
+    remaining = attempts_remaining(state)
+    return {
+        "parts_used": parts_used,
+        "max_parts": MAX_PARTS,
+        "recruits_remaining": min(remaining, max(0, MAX_PARTS - parts_used)),
+        "attempts_used": MAX_TASK_ATTEMPTS - remaining,
+        "max_task_attempts": MAX_TASK_ATTEMPTS,
+        "attempts_remaining": remaining,
+    }
+
+
 def _empty_board(now: float) -> dict[str, Any]:
     return {
         "version": SCHEMA_VERSION,
         "fanout": 0,
+        "attempts_used": 0,
         "next_part": 1,
         "next_finding": 1,
         "next_gap": 1,
@@ -637,6 +702,7 @@ def _normalize_board(raw: Any, now: float, *, scrub: Any = None) -> dict[str, An
         return base
     out = copy.deepcopy(base)
     out["version"] = SCHEMA_VERSION
+    out["attempts_used"] = _attempts_used(raw)
     for k in ("fanout", "revision", "revisions_dropped", "findings_dropped", "gaps_dropped"):
         out[k] = _safe_int(raw.get(k), 0, low=0)
     for k in ("next_part", "next_finding", "next_gap", "next_recruit"):
@@ -787,7 +853,7 @@ def _normalize_board(raw: Any, now: float, *, scrub: Any = None) -> dict[str, An
 
 def _append_revision(board: dict[str, Any], *, now: float, part_id: str, op: str,
                      target: str = "", summary: str = "", scrub: Any = None) -> int:
-    board["revision"] = _safe_int(board.get("revision"), 0, low=0) + 1
+    board["revision"] += 1  # already normalized, must never wrap behind the last persisted reservation
     rev = board["revision"]
     board["updated_at"] = round(now, 3)
     entry = {
@@ -1183,11 +1249,7 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
         "version": SCHEMA_VERSION,
         "fanout": fanout,
         "revision": revision,
-        "capacity": {
-            "parts_used": cur_fanout_count,
-            "max_parts": MAX_PARTS,
-            "recruits_remaining": max(0, MAX_PARTS - cur_fanout_count),
-        },
+        "capacity": capacity(state, cur_fanout_count),
         "parts": parts_list,
         "claims": claims_out,
         "findings": findings_out,
@@ -1382,6 +1444,9 @@ class TeamSession:
         _release_stale_board(self._board, now=now, keep_run_id=None, scrub=self._secrets, reason="stale-restart")
         self._board["fanout"] = _safe_int(self._board.get("fanout"), 0, low=0) + 1
         self._board["active_run_id"] = self._run_id
+        # Scout admits the planned list as a unit. The initial snapshot reserves
+        # every place, including work still queued when the parent is interrupted.
+        self._board["attempts_used"] = min(MAX_TASK_ATTEMPTS, self._board["attempts_used"] + len(initial_parts))
 
         for p in initial_parts:
             pid = self._alloc_part_id_locked()
@@ -1694,6 +1759,19 @@ class TeamSession:
             "summary": detail,
         }
 
+    def reserve_retry(self, part: Part) -> bool:
+        """Compete with recruits and other retries before creating another child record."""
+        with self._cond:
+            pid = self._part_ids.get(part.n)
+            if not pid or not self._is_part_active_locked(pid) or self._board["attempts_used"] >= MAX_TASK_ATTEMPTS:
+                return False
+            self._board["attempts_used"] += 1
+            _append_revision(self._board, now=self._clock(), part_id=pid, op="retry", target=pid,
+                             summary="reserved second attempt", scrub=self._secrets)
+            _enforce_bounds(self._board)
+        self._persist()
+        return True
+
     def on_attempt(self, part: Part, task_id: str, attempt: int) -> None:
         persist = False
         with self._cond:
@@ -1914,6 +1992,7 @@ class TeamSession:
             "version": SCHEMA_VERSION,
             "fanout": view.get("fanout", 0),
             "revision": view.get("revision", 0),
+            "capacity": view["capacity"],
             "planned": planned,
             "recruited": recruited,
             "done": len(by_status.get("done", [])),
@@ -2407,24 +2486,26 @@ class TeamSession:
                 persist = True
                 refused_resp = {"ok": False, "action": "recruit", "accepted": False,
                                 "error": "recruit refused: question duplicates an existing part in this fan-out"}
-            elif len(self._order) >= MAX_PARTS:
+            elif len(self._order) >= MAX_PARTS or self._board["attempts_used"] >= MAX_TASK_ATTEMPTS:
+                reason = (f"fan-out is already at the maximum of {MAX_PARTS} parts" if len(self._order) >= MAX_PARTS
+                          else f"task limit of {MAX_TASK_ATTEMPTS} worker attempts reached")
                 rid = f"r{self._board['next_recruit']}"
                 self._board["next_recruit"] += 1
                 rev = _append_revision(
                     self._board, now=now, part_id=part_id, op="recruit", target=rid,
-                    summary=f"refused recruit: limit of {MAX_PARTS} parts reached", scrub=self._secrets,
+                    summary=f"refused recruit: {reason}", scrub=self._secrets,
                 )
                 self._board["recruits"].append({
                     "id": rid, "by_part_id": part_id,
                     "question": clean_text(q_str, MAX_QUESTION_CHARS),
                     "handoff": handoff, "status": "refused",
-                    "assigned_part_id": None, "reason": f"over fan-out limit of {MAX_PARTS} parts",
+                    "assigned_part_id": None, "reason": reason,
                     "rev": rev, "at": round(now, 3),
                 })
                 _enforce_bounds(self._board)
                 persist = True
                 refused_resp = {"ok": False, "action": "recruit", "accepted": False,
-                                "error": f"recruit refused: fan-out is already at the maximum of {MAX_PARTS} parts"}
+                                "error": f"recruit refused: {reason}", "parts_remaining": 0}
             elif not self._can_accept_recruit():
                 rid = f"r{self._board['next_recruit']}"
                 self._board["next_recruit"] += 1
@@ -2453,6 +2534,9 @@ class TeamSession:
                 self._part_ids[n] = pid
                 self._handoffs[pid] = handoff
                 self._order.append(pid)
+                # next_to_start also persists before returning a part, even if it
+                # wins the race to save this reservation after we release _cond.
+                self._board["attempts_used"] += 1
                 self._recruit_queue.append(pid)
                 self._part_substantive[pid] = 0
                 rid = f"r{self._board['next_recruit']}"
@@ -2498,7 +2582,8 @@ class TeamSession:
                     "part_id": pid,
                     "status": "queued",
                     "parts_used": len(self._order),
-                    "parts_remaining": max(0, MAX_PARTS - len(self._order)),
+                    "parts_remaining": min(MAX_PARTS - len(self._order),
+                                           MAX_TASK_ATTEMPTS - self._board["attempts_used"]),
                     "rev": rev,
                 }
         if persist:

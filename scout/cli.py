@@ -363,6 +363,9 @@ def _team(a) -> int:
     if enabled:
         from .team import for_model
         board = for_model(rec.state)
+        if not board:  # team enabled, no assignments yet
+            from .team import capacity
+            board = {"capacity": capacity(rec.state)}
     count = snapshot_count(rec.state)
     if count is None:
         print("error: check the deferred candidates in the saved task record", file=sys.stderr)

@@ -5,6 +5,12 @@ team support for both runs. Record the revision, model, Strata fingerprint, brow
 route settings and limits. Keep them fixed and run one arm at a time. The web and model
 responses can vary between runs.
 
+For a team task, count worker records across **all** rounds for the same parent ID.
+The [six-attempt limit](V21-BUDGETS.md#team-worker-budget) includes retries. A
+reservation can survive interruption before a child writes its first record, so
+check the parent's saved budget as well. Earlier V2.1 builds allowed six parts
+in every round. Keep measurements from those builds separate.
+
 **Both commands auto-approve requests.** The eval sets approval mode to `ask` and answers
 yes. Use an isolated test environment with disposable profiles, no personal accounts or
 credentials, and permission to use the tasks' routes and live services. Use a fresh private

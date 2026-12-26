@@ -1475,8 +1475,9 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
                                                     # a different value exits with status 2 and names the record's value
 ```
 
-**Coordinated research (V2.1, live tests pending).** Add `--team` to `run` to let workers coordinate on a bounded
-board. `resume` and supervised restarts keep the recorded choice. Inspect it offline with
+**Coordinated research (V2.1).** Add `--team` to `run` to let workers coordinate on a bounded
+board. Each team task has [six worker attempts](V21-BUDGETS.md#team-worker-budget) including recruits
+and retries. Resumes and supervised restarts keep the remaining allowance. Inspect it offline with
 `python -m scout team TASK_ID --json`. In either mode, Scout checks the budget before each action and counts
 deferred candidates as unverified and unfiled. See the [operating guide](V21.md) for a fixed-budget comparison.
 
